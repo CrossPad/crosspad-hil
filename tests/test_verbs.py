@@ -86,6 +86,16 @@ def test_app_start_err_raises_bad_args(make_link) -> None:
     assert "APP_LIST" not in link.fake.written
 
 
+def test_app_start_name_with_spaces(make_link) -> None:
+    # Firmware 2026-12 reads the rest of the line: "Load App from SD".
+    link = make_link(
+        [("APP_START Load App from SD", "OK")],
+        sequences={"APP_LIST": ["APPS: Firmware,Load App from SD running=Load App from SD"]},
+    )
+    assert verbs.app_start(link, "Load App from SD", wait_s=1.0) == {"running": "Load App from SD"}
+    assert link.fake.written[0] == "APP_START Load App from SD"
+
+
 def test_app_start_never_running_times_out(make_link) -> None:
     link = make_link([("APP_START Sampler", "OK"),
                       ("APP_LIST", "APPS: Sampler running=-")])
@@ -94,7 +104,7 @@ def test_app_start_never_running_times_out(make_link) -> None:
     assert ei.value.code == "TIMEOUT"
 
 
-@pytest.mark.parametrize("name", ["", "x" * 32, "has space"])
+@pytest.mark.parametrize("name", ["", "x" * 32, " edge", "edge ", "tab\there"])
 def test_app_start_rejects_bad_name(make_link, name: str) -> None:
     link = make_link()
     with pytest.raises(HilError) as ei:

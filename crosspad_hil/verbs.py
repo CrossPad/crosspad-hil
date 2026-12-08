@@ -25,7 +25,7 @@ from .errors import BAD_ARGS, NOT_SUPPORTED, TIMEOUT, HilError
 from .parsers import parse_cdc_reply, parse_enc_group
 
 _POLL_S = 0.25
-_APP_NAME_MAX = 31          # hil_control.cpp: char name[32]; sscanf "%31s"
+_APP_NAME_MAX = 31          # hil_control.cpp: char name[32], the rest of the line
 _BLE_ADDR_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")   # BLE_CONNECT %23s
 
 
@@ -100,10 +100,12 @@ def app_list(link: CdcLink) -> dict[str, Any]:
 
 
 def app_start(link: CdcLink, name: str, wait_s: float = 3.0) -> dict[str, Any]:
+    # Inner spaces are fine ("Load App from SD": the firmware reads the rest of
+    # the line); an edge space or another whitespace character never names an app.
     if not isinstance(name, str) or not name or len(name) > _APP_NAME_MAX \
-            or any(ch.isspace() for ch in name):
-        raise HilError(BAD_ARGS, f"app name must be 1..{_APP_NAME_MAX} chars without "
-                       f"whitespace, got {name!r}", hint="APP_LIST names the apps", name=name)
+            or name != name.strip() or any(ch.isspace() and ch != " " for ch in name):
+        raise HilError(BAD_ARGS, f"app name must be 1..{_APP_NAME_MAX} chars, no whitespace "
+                       f"but inner spaces, got {name!r}", hint="APP_LIST names the apps", name=name)
     _ok(link, f"APP_START {name}", err_code=BAD_ARGS)
     # The OK only means the launch was queued on the LVGL thread (hil_control.cpp
     # lv_async_call_locked). APP_LIST running= is the state that proves it.
