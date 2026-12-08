@@ -193,7 +193,9 @@ _SSID_ESCAPES = {"r": "\r", "n": "\n"}
 _FAMILY_ERR_RE = re.compile(r"^([A-Z][A-Z0-9]*)_ERR(?:OR)?(?:\s+(.*))?$")
 _KITSTATUS_RE = re.compile(r"current=(-?\d+)\s+loading=(\d+)\s+pending=(-?\d+)\s+name=(.*)$")
 # Newer firmware appends fields after running= ("running=Sampler selector=3").
-_APPS_RE = re.compile(r"^(.*?)\s*running=(\S*)(?:\s+(.*))?$")
+# running= is a name that may have spaces ("Load App from SD"); fields a newer
+# firmware appends after it are key=value.
+_APPS_RE = re.compile(r"^(.*?)\s*running=(.*?)(?:\s+(\w+=.*))?$")
 _BUCKET_RE = re.compile(r"<=(\S+)\s+u=(\d+)/(\d+)B\s+f=(\d+)/(\d+)B")
 _MEMBIG_RE = re.compile(r"@([0-9a-fA-F]+)=(\d+)")
 _ENCFOCUS_RE = re.compile(r"obj=(\S+)\s+idx=(-?\d+)(?:\s+edit=([01]))?\s+text=(.*)$")

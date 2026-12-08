@@ -44,6 +44,16 @@ CASES: list[tuple[str, dict]] = [
         {"kind": "apps", "apps": ["Sampler", "Sequencer", "Settings"], "running": "Sampler"},
     ),
     ("APPS:  running=-", {"kind": "apps", "apps": [], "running": None}),
+    # an app name with spaces (firmware 2026-12)
+    (
+        "APPS: Firmware,Load App from SD running=Load App from SD",
+        {"kind": "apps", "apps": ["Firmware", "Load App from SD"], "running": "Load App from SD"},
+    ),
+    (
+        "APPS: Load App from SD running=Load App from SD selector=3",
+        {"kind": "apps", "apps": ["Load App from SD"], "running": "Load App from SD",
+         "extra": {"selector": 3}},
+    ),
     # newer firmware appends fields after running=
     (
         "APPS: Sampler,Settings running=Sampler selector=3",

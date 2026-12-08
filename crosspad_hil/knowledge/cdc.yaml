@@ -24,7 +24,7 @@ verbs:
   # -- apps ----------------------------------------------------------
   APP_LIST:        {args: [], reply: "APPS:", end: null, profile: default}
   APP_VERSIONS:    {args: [], reply: multi, prefix: ["APPVER:", "LIBVER:", "BOARD:"], end: "APPVER: end", profile: default}   # LIBVER: core=… gui=… stm_proto=have/want; BOARD: fw=<rev> pcb=<n|-> (hardware/firmware revision from bcdDevice, row absent on firmware that predates it)
-  APP_START:       {args: ["name:str"], reply: "OK", end: null, profile: default}   # "%31s"; ERR unknown app
+  APP_START:       {args: ["name:str"], reply: "OK", end: null, profile: default}   # the rest of the line, <= 31 chars (older firmware: "%31s"); ERR unknown app
   APP_STOP:        {args: [], reply: "OK", end: null, profile: default}   # ERR no_launcher before the launcher exists (the first seconds of a boot) and in transfer/network mode
   APP_DESTROY:     {args: [], reply: "OK", end: null, profile: default}
   APP_SELF_CLOSE:  {args: [], reply: "OK", end: null, profile: default}
