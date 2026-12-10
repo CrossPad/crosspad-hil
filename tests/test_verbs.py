@@ -421,6 +421,25 @@ def test_ulp_counts(make_link) -> None:
     assert out == {"running": 1, "period_ms": 100, "heartbeat": 617}
 
 
+def test_wrap_stats_counts_by_wrapped_function(make_link) -> None:
+    link = make_link([("WRAP_STATS",
+                       "WRAP: dcd_event_handler=212 lv_malloc_core=48213 lv_realloc_core=977 "
+                       "lv_free_core=41002 sdmmc_card_init=1 sdmmc_read_sectors=1630 "
+                       "sdmmc_write_sectors=0")])
+    assert verbs.wrap_stats(link) == {
+        "dcd_event_handler": 212, "lv_malloc_core": 48213, "lv_realloc_core": 977,
+        "lv_free_core": 41002, "sdmmc_card_init": 1, "sdmmc_read_sectors": 1630,
+        "sdmmc_write_sectors": 0,
+    }
+
+
+def test_wrap_stats_on_firmware_without_the_verb(make_link) -> None:
+    link = make_link([])        # the fake echoes an unknown line, as the board does
+    with pytest.raises(HilError) as exc:
+        verbs.wrap_stats(link)
+    assert exc.value.code == "UNKNOWN_VERB"
+
+
 def test_mem_blocks_two_lines(make_link) -> None:
     link = make_link([("MEM_BLOCKS", [
         "MEMBLK: biggest_used=16384 | <=64 u=400/12000B f=10/300B | <=128 u=100/9000B f=2/200B "
