@@ -75,7 +75,7 @@ extras and exit 2 naming what is missing without them.
 | `rt_glitch` | phased UAC2 capture: clicks under pad/LED load that a held pad does not have |
 | `sampler_record` | record the sampler through the board's own UAC2 endpoint and score it |
 | `seq_kit_change` | record a take in a scene of its own, load another kit while it plays and then the first one back: every hit stays, and the scenes are stored outside the kits folder |
-| `smoke` | reset, capture the boot log, check markers / E-lines / fatals / boot loops |
+| `smoke` | reset, capture the boot log, check markers / E-lines / fatals / boot loops, then read `WRAP_STATS` and fail on a linker wrap the boot never called (`--no-wraps` skips it; firmware without the verb gets a note) |
 | `song_bounce` | record a scene, bounce it to the audio song (`ASONG BOUNCE`), play the song, then STOP/PLAY it hard: no underruns, every clip opens, no reset (`RESET_LOG`) |
 | `speaker_acoustic` | record the built-in mics while the sampler plays; did the speaker sound? |
 | `speedtest` | ramp the pad hit rate until the device drops hits, per pad set |
