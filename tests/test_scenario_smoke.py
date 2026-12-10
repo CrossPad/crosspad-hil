@@ -79,6 +79,10 @@ HEALTHY_WRAPS = ("WRAP: dcd_event_handler=212 lv_malloc_core=48213 lv_realloc_co
                  "lv_free_core=41002 sdmmc_card_init=1 sdmmc_read_sectors=1630 "
                  "sdmmc_write_sectors=6")
 APPS = ("APP_LIST", "APPS: Sampler,Mixer running=-")
+# The same boot with a card in: the card's wraps are asserted only then.
+HEALTHY_BOOT_SD = [*HEALTHY_BOOT, "I (1800) SD: SD Card mounted successfully"]
+MKDIR = ("FS_MKDIR /sdcard/.hil_wrap_probe", "OK")
+RMDIR = ("FS_DELETE /sdcard/.hil_wrap_probe", "OK")
 
 
 def make_ctx(tmp_path: Path, lines: list[str],
@@ -254,7 +258,7 @@ def wraps_line(**override: int) -> str:
 
 
 def test_healthy_boot_reports_every_wrap_called(tmp_path: Path) -> None:
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is True
     wraps = report.data["wraps"]
@@ -271,8 +275,9 @@ def test_healthy_boot_reports_every_wrap_called(tmp_path: Path) -> None:
 def test_a_wrap_never_called_fails(tmp_path: Path, name: str) -> None:
     if name in smoke.WRAPS_NOT_CHECKED:
         pytest.skip(f"{name} is not asserted: {smoke.WRAPS_NOT_CHECKED[name]}")
-    cdc = FakeSerial([APPS, ("WRAP_STATS", wraps_line(**{name: 0}))], timeout=0.01)
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT, cdc)
+    cdc = FakeSerial([APPS, MKDIR, RMDIR, ("WRAP_STATS", wraps_line(**{name: 0}))],
+                     timeout=0.01)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is False
     assert report.exit_code == 1
@@ -284,7 +289,7 @@ def test_a_wrap_never_called_fails(tmp_path: Path, name: str) -> None:
 def test_a_wrap_the_scenario_does_not_know_is_asserted_too(tmp_path: Path) -> None:
     line = wraps_line() + " ff_mutex_take=0"
     cdc = FakeSerial([APPS, ("WRAP_STATS", line)], timeout=0.01)
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT, cdc)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is False
     assert report.data["wraps"]["zero"] == ["ff_mutex_take"]
@@ -295,7 +300,7 @@ def test_a_wrap_named_as_not_checked_is_reported_not_asserted(
     monkeypatch.setattr(smoke, "WRAPS_NOT_CHECKED",
                         {"sdmmc_write_sectors": "a boot only reads the card"})
     cdc = FakeSerial([APPS, ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0))], timeout=0.01)
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT, cdc)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is True
     assert report.data["wraps"]["zero"] == []
@@ -307,7 +312,7 @@ def test_a_wrap_named_as_not_checked_is_reported_not_asserted(
 
 def test_reply_with_no_counts_fails(tmp_path: Path) -> None:
     cdc = FakeSerial([APPS, ("WRAP_STATS", "WRAP:")], timeout=0.01)
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT, cdc)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is False
     assert "WRAP_STATS FAILED: the reply lists no wrap" in report.summary
@@ -315,7 +320,7 @@ def test_reply_with_no_counts_fails(tmp_path: Path) -> None:
 
 def test_firmware_without_the_verb_passes_with_a_note(tmp_path: Path) -> None:
     cdc = FakeSerial([APPS], timeout=0.01)          # WRAP_STATS is echoed back
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT, cdc)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is True
     assert report.exit_code == 0
@@ -336,7 +341,7 @@ class GluedEchoSerial(FakeSerial):
 
 def test_firmware_whose_echo_has_no_line_end_passes_with_a_note(tmp_path: Path) -> None:
     cdc = GluedEchoSerial([APPS, ("CDC_STATS", "CDCSTATS: rx=10 cmds=2 drop=0")], timeout=0.01)
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT, cdc)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is True
     assert report.data["wraps"]["supported"] is False
@@ -345,7 +350,7 @@ def test_firmware_whose_echo_has_no_line_end_passes_with_a_note(tmp_path: Path) 
 
 
 def test_no_wraps_param_leaves_the_cdc_port_alone(tmp_path: Path) -> None:
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5, wraps=False), base.Progress())
     assert report.passed is True
     assert "wraps" not in report.data
@@ -353,7 +358,7 @@ def test_no_wraps_param_leaves_the_cdc_port_alone(tmp_path: Path) -> None:
 
 
 def test_board_that_cannot_be_asked_fails(tmp_path: Path) -> None:
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD)
 
     def refuse() -> Any:
         raise HilError(TIMEOUT, "no APPS: reply within 25s")
@@ -366,7 +371,7 @@ def test_board_that_cannot_be_asked_fails(tmp_path: Path) -> None:
 
 
 def test_busy_port_is_an_environment_error(tmp_path: Path) -> None:
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD)
 
     def refuse() -> Any:
         raise HilError(PORT_BUSY, "/dev/ttyACM0 is held by pid 1")
@@ -378,7 +383,7 @@ def test_busy_port_is_an_environment_error(tmp_path: Path) -> None:
 
 
 def test_audio_profile_has_no_cdc_and_says_so(tmp_path: Path) -> None:
-    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD)
 
     def refuse() -> Any:
         raise HilError(NO_CDC_IN_AUDIO_MODE, "dev_ab12 is in MIDI+UAC2 profile")
@@ -388,3 +393,65 @@ def test_audio_profile_has_no_cdc_and_says_so(tmp_path: Path) -> None:
     assert report.passed is True
     assert ("note: linker wraps not checked: no CDC endpoint in the MIDI+UAC2 profile"
             in report.summary)
+
+
+def test_without_a_card_the_card_wraps_are_reported_not_asserted(tmp_path: Path) -> None:
+    line = wraps_line(sdmmc_card_init=1, sdmmc_read_sectors=0, sdmmc_write_sectors=0)
+    cdc = FakeSerial([APPS, ("WRAP_STATS", line)], timeout=0.01)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT, cdc)       # no mount line in this boot
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
+    assert report.passed is True
+    assert report.data["wraps"]["zero"] == []
+    assert set(report.data["wraps"]["not_checked"]) == set(smoke.SD_WRAPS)
+    assert ("note: wrap not checked: sdmmc_read_sectors=0 (no card mounted in this boot)"
+            in report.summary)
+    assert not any(w.startswith("FS_") for w in cdc.written)
+
+
+def test_without_a_card_the_other_wraps_are_still_asserted(tmp_path: Path) -> None:
+    cdc = FakeSerial([APPS, ("WRAP_STATS", wraps_line(lv_malloc_core=0))], timeout=0.01)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT, cdc)
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
+    assert report.passed is False
+    assert report.data["wraps"]["zero"] == ["lv_malloc_core"]
+
+
+def test_a_boot_that_wrote_nothing_gets_a_card_write_first(tmp_path: Path) -> None:
+    cdc = FakeSerial([APPS, MKDIR, RMDIR,
+                      ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0)),
+                      ("WRAP_STATS", wraps_line(sdmmc_write_sectors=10))], timeout=0.01)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
+    assert report.passed is True
+    assert report.data["wraps"]["calls"]["sdmmc_write_sectors"] == 10
+    assert cdc.written[-4:] == ["WRAP_STATS", MKDIR[0], RMDIR[0], "WRAP_STATS"]
+
+
+def test_write_wrap_still_at_zero_after_a_card_write_fails(tmp_path: Path) -> None:
+    cdc = FakeSerial([APPS, MKDIR, RMDIR,
+                      ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0))], timeout=0.01)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
+    assert report.passed is False
+    assert report.data["wraps"]["zero"] == ["sdmmc_write_sectors"]
+    assert "WRAP NEVER CALLED: sdmmc_write_sectors" in report.summary
+
+
+def test_a_directory_left_by_a_dead_run_is_still_a_write(tmp_path: Path) -> None:
+    cdc = FakeSerial([APPS, (MKDIR[0], "FS_ERR mkdir_17"), RMDIR,
+                      ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0)),
+                      ("WRAP_STATS", wraps_line(sdmmc_write_sectors=4))], timeout=0.01)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
+    assert report.passed is True
+    assert report.data["wraps"]["not_checked"] == {}
+
+
+def test_card_that_refuses_the_write_leaves_the_write_wrap_unchecked(tmp_path: Path) -> None:
+    cdc = FakeSerial([APPS, (MKDIR[0], "FS_ERR mkdir_30"), (RMDIR[0], "FS_ERR stat_2"),
+                      ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0))], timeout=0.01)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
+    assert report.passed is True
+    assert list(report.data["wraps"]["not_checked"]) == ["sdmmc_write_sectors"]
+    assert "the card write that runs it failed" in report.summary
