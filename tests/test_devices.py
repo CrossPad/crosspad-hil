@@ -101,6 +101,8 @@ def test_bcd_decoders() -> None:
     assert devices.pcb_from_bcd(0x0200) is None         # STM image without the PCB
     assert devices.pcb_from_bcd(0x302A) is None         # not BCD
     assert devices.board_rev_from_pcb(20) == "v2"
+    assert devices.board_rev_from_pcb(21) == "v2"         # rev 2.1 runs the v2 image
+    assert devices.pcb_from_bcd(0x3021) == 21
     assert devices.board_rev_from_pcb(19) == "v1"
     assert devices.board_rev_from_pcb(16) == "v1"
     assert devices.board_rev_from_pcb(99) is None
