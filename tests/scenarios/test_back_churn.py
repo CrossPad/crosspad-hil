@@ -19,6 +19,15 @@ def test_deny_lets_ordinary_buttons_through(label: str) -> None:
     assert not back_churn.DENY.search(label)
 
 
+def test_default_skip_names_the_apps_where_one_press_acts() -> None:
+    # A kit tile of Load App from SD is labelled with the kit's letter, which no
+    # pattern in DENY can tell from an ordinary button: the app is left alone.
+    assert not back_churn.DENY.search("A") and not back_churn.DENY.search("ACID")
+    assert "Load App from SD" in back_churn.DEFAULT_SKIP
+    help_text = back_churn.Params.__dataclass_fields__["skip"].metadata["help"]
+    assert ",".join(back_churn.DEFAULT_SKIP) in help_text
+
+
 class _Ctx:
     def __init__(self) -> None:
         import threading
