@@ -917,6 +917,12 @@ def mem(link: CdcLink) -> dict[str, Any]:
     return _without_kind(_query(link, "MEM", "MEM:", "mem"))
 
 
+def wrap_stats(link: CdcLink) -> dict[str, int]:
+    """Calls since boot of every function the firmware replaces at link time,
+    by the wrapped function's name. UNKNOWN_VERB on firmware without the verb."""
+    return dict(_query(link, "WRAP_STATS", "WRAP:", "wraps")["calls"])
+
+
 def mem_blocks(link: CdcLink) -> dict[str, Any]:
     # Two lines by design (hil_control.cpp: the CDC endpoint takes ~512 B per
     # write, the block list would be cut off if it shared the first).
@@ -1756,7 +1762,8 @@ VERBS: dict[str, Callable[..., dict[str, Any]]] = {
     "pad_mix": pad_mix, "pad_mix_set": pad_mix_set, "kit_save": kit_save,
     "enc_rotate": enc_rotate, "enc_press": enc_press, "enc_group": enc_group,
     "enc_focus": enc_focus, "enc_state": enc_state, "ui_state": ui_state,
-    "led_state": led_state, "mem": mem, "mem_blocks": mem_blocks, "clock_status": clock_status,
+    "led_state": led_state, "mem": mem, "mem_blocks": mem_blocks, "wrap_stats": wrap_stats,
+    "clock_status": clock_status,
     "seq": seq, "song": song, "asong": asong, "reset_count": reset_count,
     "settings_reset": settings_reset, "settings_export": settings_export,
     "settings_import": settings_import, "settings_status": settings_status,
