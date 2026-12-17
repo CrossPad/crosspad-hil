@@ -48,7 +48,7 @@ UAC2_NAME_MATCH = "Crosspad Audio"     # hil_sampler_record.py AUDIO_DEV_MATCH
 ESP_BCD_MAJOR = 0x05                  # platform-idf usb_descriptors.h USB_BCD_BASE >> 8
 ESP_BCD_REVS = {1: "v1", 2: "v2"}     # BSP_BOARD_REV_NUM
 STM_BCD_PCB_MARK = 0x30               # CrossPad_STM32_r2 usbd_composite_cdc_midi.c
-PCB_REVS = {16: "v1", 19: "v1", 20: "v2"}   # PCB_REVISION of each STM line
+PCB_REVS = {16: "v1", 19: "v1", 20: "v2", 21: "v2"}   # PCB_REVISION of each STM line (rev 2.1 runs the v2 ESP image)
 
 _SUBPROCESS_TIMEOUT_S = 5.0
 
