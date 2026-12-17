@@ -41,7 +41,12 @@ from crosspad_hil.scenarios.base import Artifact, Context, Progress, Report
 # Apps that are not a "visit": they power the device down or reflash it.
 # Settings is *not* skipped here (app_churn skips it) — it is the other
 # multi-level app, and levels are the point.
-DEFAULT_SKIP: tuple[str, ...] = ("Power OFF", "Firmware")
+# "Load App from SD" is a page of the card's kit tiles, and one press on a tile
+# runs that kit: the board restarts into the other slot's firmware, or writes a
+# kit from the card over that slot first, with no question for an official kit.
+# DENY cannot guard it — ENC_GROUP names a tile by its first label, the kit's
+# letter — so an app that acts on a single press is named here.
+DEFAULT_SKIP: tuple[str, ...] = ("Power OFF", "Firmware", "Load App from SD")
 
 # Labels a blind descent must never press. This scenario presses things it has
 # not read, so the deny-list is what keeps it from erasing a kit or powering the
@@ -123,7 +128,8 @@ class Params:
     )
     skip: list[str] | None = field(
         default=None,
-        metadata={"help": "comma-separated apps to leave alone (default: Power OFF,Firmware)"},
+        metadata={"help": "comma-separated apps to leave alone "
+                          f"(default: {','.join(DEFAULT_SKIP)})"},
     )
     cases: list[str] | None = field(
         default=None,

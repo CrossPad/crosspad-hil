@@ -263,7 +263,22 @@ def test_registered_and_defaults() -> None:
     assert (p.rounds, p.depth, p.clicks, p.apps, p.skip, p.cases, p.leak_bytes) == \
         (8, 3, 8, None, None, None, 32)
     # Settings is a target here, unlike in app_churn: it is the multi-level app.
-    assert back_churn.DEFAULT_SKIP == ("Power OFF", "Firmware")
+    assert back_churn.DEFAULT_SKIP == ("Power OFF", "Firmware", "Load App from SD")
+
+
+def test_load_app_from_sd_is_never_walked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Its page is the card's kit tiles: one press on a tile restarts the board
+    # into that firmware (and installs it first when only the card holds it).
+    monkeypatch.setitem(globals(), "LAUNCHER", [*LAUNCHER, "Load App from SD"])
+    dev = StackDevice()
+    ctx, _ = make_ctx(tmp_path, dev)
+    report = back_churn.SCENARIO.run(
+        ctx, back_churn.Params(rounds=2, cases=["none"], **FAST), base.Progress())
+    assert report.passed is True
+    assert report.data["targets"] == ["Sampler", "Mixer", "Fishtank", "Settings"]
+    assert report.data["skipped"] == ["Power OFF", "Load App from SD"]
+    assert "APP_START Load App from SD" not in dev.written
+    assert "Load App from SD" not in dev.visits
 
 
 def test_deny_and_up_lists() -> None:
