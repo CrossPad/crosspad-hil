@@ -398,6 +398,14 @@ def _parse_mem(body: str) -> dict:
     return {"kind": "mem", **_kv(body)}
 
 
+def _parse_wraps(body: str) -> dict:
+    # "WRAP: dcd_event_handler=%u lv_malloc_core=%u ... sdmmc_write_sectors=%u": the
+    # firmware's list of linker wraps, each with its calls since boot. The names
+    # are the firmware's; a field that is not a count is left out.
+    return {"kind": "wraps",
+            "calls": {k: v for k, v in _kv(body).items() if isinstance(v, int)}}
+
+
 def _parse_clock(body: str) -> dict:
     # "CLOCK: src=host|int bpm=%.2f running=%d ticks_in=%u ticks_out=%u last_gap_us=%d
     #  max_jitter_us=%d max_late_us=%d"
@@ -891,6 +899,8 @@ def parse_cdc_reply(line: str) -> dict | None:
         return _parse_mem(body)
     if prefix == "CLOCK":
         return _parse_clock(body)
+    if prefix == "WRAP":
+        return _parse_wraps(body)
     if prefix == "MEMBLK":
         return _parse_memblk(body)
     if prefix == "MEMBIG":
