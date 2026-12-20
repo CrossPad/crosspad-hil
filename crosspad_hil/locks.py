@@ -115,6 +115,47 @@ def trusted_file(st: os.stat_result) -> bool:
     return is_shared_stat(st)
 
 
+def open_shared(path: Path, flags: int, *, create: bool = False) -> int:
+    """A descriptor of a regular file in the shared dir, never through a link
+    or a second name: another member could otherwise point ``path`` at a file
+    of this user's and have it read, written or chmod-ed with this user's
+    rights. ``create`` makes it (0660) when missing; only a file this call
+    made is chmod-ed. FileNotFoundError when missing and not ``create``."""
+    fd = -1
+    created = False
+    if create:
+        try:
+            fd = os.open(str(path), flags | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                         SHARED_FILE_MODE)
+            created = True
+        except FileExistsError:
+            pass
+    if fd < 0:
+        try:
+            fd = os.open(str(path), flags | _NOFOLLOW)
+        except OSError as e:
+            if isinstance(e, FileNotFoundError):
+                raise
+            raise HilError(ENV, f"{path} is not safe to trust: {e.strerror}",
+                           reason="unsafe_shared_file", path=str(path)) from None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not trusted_file(st):
+        os.close(fd)
+        raise HilError(ENV, f"{path} is not safe to trust: not a plain file of the group",
+                       hint=f"remove {path}", reason="unsafe_shared_file", path=str(path))
+    if created:
+        os.fchmod(fd, SHARED_FILE_MODE)
+    return fd
+
+
+def read_text(path: Path) -> str:
+    """``path``'s text; under the shared dir through ``open_shared``."""
+    if not is_shared(path.parent):
+        return Path(path).read_text(encoding="utf-8")
+    with os.fdopen(open_shared(path, os.O_RDONLY), encoding="utf-8") as fh:
+        return fh.read()
+
+
 def is_shared_stat(st: os.stat_result) -> bool:
     return (shared_root() is not None and st.st_gid in _our_gids()
             and not st.st_mode & stat.S_IRWXO)

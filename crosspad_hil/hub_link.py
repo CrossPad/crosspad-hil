@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from crosspad_hil import hub_ipc
+from crosspad_hil import hub_ipc, locks
 from crosspad_hil.cdc import BurstResult, CdcLink, Reply, verb_timeout_s
 from crosspad_hil.devices import Device, UsbMode
 from crosspad_hil.errors import ENV, NO_CDC_IN_AUDIO_MODE, NO_DEVICE, HilError
@@ -82,9 +82,10 @@ def _spawn_hub() -> None:
                                    | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         kwargs["start_new_session"] = True
-    # `-m` puts the working directory first on sys.path: run from our own private
-    # dir, not wherever the caller stands, or a crosspad_hil/ there would run instead.
-    kwargs["cwd"] = str(hub_ipc.private_dir(hub_ipc.endpoint_file().parent))
+    # `-m` puts the working directory first on sys.path: run from this user's own
+    # private dir -- never wherever the caller stands, nor the shared dir another
+    # account can write into -- or a crosspad_hil/ there would run instead.
+    kwargs["cwd"] = str(locks.private_lock_dir(locks.user_lock_dir()))
     subprocess.Popen([sys.executable, "-m", "crosspad_hil.cli", "midi", "hub", "run"], **kwargs)
 
 

@@ -47,8 +47,8 @@ def default_path() -> Path:
 
 def _load(path: Path) -> dict[str, dict[str, Any]]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(locks.read_text(path))
+    except (OSError, ValueError, HilError):
         return {}
     return data if isinstance(data, dict) else {}
 

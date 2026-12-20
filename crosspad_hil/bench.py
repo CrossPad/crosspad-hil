@@ -127,10 +127,11 @@ def _exclusive(path: Path) -> Iterator[None]:
     """Exclusive advisory lock on ``path`` (flock on POSIX, msvcrt on Windows)."""
     if locks.is_shared(path.parent):
         locks.shared_dir(path.parent)
+        fh = os.fdopen(locks.open_shared(path, os.O_RDWR, create=True), "r+b")
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+b") as fh:
-        _share(fh.fileno(), path)
+        fh = open(path, "a+b")  # noqa: SIM115 - closed by the with below
+    with fh:
         if sys.platform == "win32":  # pragma: no cover - exercised on Windows only
             import msvcrt
 
@@ -181,7 +182,7 @@ class Bench:
 
     def _load(self) -> dict:
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            raw = locks.read_text(self.path)
         except FileNotFoundError:
             return {"version": _FILE_VERSION, "devices": {}}
         try:

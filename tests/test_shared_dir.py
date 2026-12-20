@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -133,3 +134,40 @@ def test_a_shared_file_open_to_others_is_not_trusted(shared):
     st_ok = os.stat_result((stat.S_IFREG | 0o660, 0, 0, 1, os.getuid() + 1, os.getegid(),
                             0, 0, 0, 0))
     assert locks.trusted_file(st_ok)
+
+
+def test_a_link_planted_as_the_lease_lock_is_refused_and_its_target_untouched(shared, tmp_path):
+    mine = tmp_path / "mine.txt"
+    mine.write_text("private")
+    os.chmod(mine, 0o600)
+    (shared / "bench.json.lock").symlink_to(mine)
+    with pytest.raises(HilError) as e:
+        bench.Bench().claim(holder="ci", device="dev_1")
+    assert e.value.code == ENV
+    assert _mode(mine) == 0o600 and mine.read_text() == "private"
+
+
+def test_a_link_planted_as_the_lease_is_not_read(shared, tmp_path):
+    mine = tmp_path / "secret.json"
+    mine.write_text('{"version": 1, "devices": {}}')
+    (shared / "bench.json").symlink_to(mine)
+    with pytest.raises(HilError):
+        bench.Bench().claim(holder="ci", device="dev_1")
+
+
+def test_a_hard_link_planted_as_the_lease_lock_is_refused(shared, tmp_path):
+    mine = shared / "elsewhere"
+    mine.write_text("")
+    os.link(mine, shared / "bench.json.lock")
+    with pytest.raises(HilError):
+        bench.Bench().claim(holder="ci", device="dev_1")
+
+
+def test_the_hub_is_never_spawned_from_the_shared_dir(shared, monkeypatch):
+    from crosspad_hil import hub_link
+    seen = {}
+    monkeypatch.setattr(hub_link.subprocess, "Popen",
+                        lambda argv, **kw: seen.setdefault("cwd", kw["cwd"]))
+    hub_link._spawn_hub()
+    assert seen["cwd"] == str(locks.user_lock_dir())
+    assert not locks.is_shared(Path(seen["cwd"]))
