@@ -105,11 +105,12 @@ STALL_MARGIN_S = 120.0
 # Per-visit / per-round costs measured on the bench, used to size a step's budget.
 APP_CHURN_VISIT_OVERHEAD_S = 2.0    # APP_START + APP_LIST + APP_STOP on top of dwell+settle
 APP_CHURN_APPS_GUESS = 8            # visits per round when the launcher list is not known yet
-# One lap of every app, --depth levels deep, clicked back out. Measured 9.09 on
-# the bench with ten targets at depth 3: 2/6/8 rounds took 132/133/139 s per
-# round. The old figure of 60 s gave eight rounds a 17-minute budget, and the
-# gate wrote TIMEOUT over a run that was passing.
-BACK_CHURN_ROUND_S = 140.0
+# One lap of every app, --depth levels deep, clicked back out. A round grows with
+# the launcher: 132-139 s with ten targets at depth 3 (2026-09); 298 s with
+# thirteen (2026-11-26, eight rounds in 2383 s) and 290-325 s on 2026-12-20,
+# where the 140 s figure gave eight rounds 38.3 minutes and the gate wrote
+# TIMEOUT over a run in its last round.
+BACK_CHURN_ROUND_S = 320.0
 KIT_CHURN_SWAP_OVERHEAD_S = 4.0     # a load takes 1.5-3.5 s on top of the dwell (4-bit card)
 USB_MODE_CYCLE_S = 40.0             # two re-enumerations per cycle, ~15 s each on a slow hub
 STEP_SETUP_S = 30.0                 # discovery, kit seeding, the MEM reads around a step
