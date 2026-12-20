@@ -315,6 +315,13 @@ class BeatRun:
             },
             "seq_file": seq.get("file"),
         }
+        if int((self.home["desk"].get("Sampler") or {}).get("mute") or 0):
+            # The bounce renders through the Sampler's channel: muted, it is silent.
+            raise HilError(
+                ENV,
+                "the Sampler's mixer channel is muted (a saved setting)",
+                hint="unmute it in the Mixer (M), or MIX_MUTE <its MIX_LVL index> 0 over CDC",
+            )
         self.base = {
             "resets": verbs.reset_count(L),
             "mem": verbs.mem(L),
@@ -384,7 +391,11 @@ class BeatRun:
                 lambda s: "pick a take" in s or ".wav" in s.lower() or s.strip().endswith(".."),
                 settle_s=1.0,
             )
-            self.click_on(lambda s: self.names["file"] in s, settle_s=1.5)
+            self.click_on(lambda s: self.names["file"] in s, settle_s=0.5)
+            # Since Slicer 0.7.0 the list is crosspad-gui's file explorer: a click picks
+            # the file, Load opens it.
+            if any(lab.strip() == "Load" for lab in self.labels()):
+                self.click_on(lambda s: s.strip() == "Load", settle_s=1.5)
             out["open"] = "file list"
         except StepFailed as exc:
             out["open"] = f"STOOL OV ({exc})"
