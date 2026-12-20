@@ -2,6 +2,13 @@
 
 One lock file per port under ``$XDG_RUNTIME_DIR/crosspad-hil`` (or a per-user
 temp dir), created with ``O_CREAT|O_EXCL`` so two processes cannot both win.
+
+``$CROSSPAD_HIL_SHARED_DIR`` puts the locks (``<dir>/run``), the hub's socket,
+the bench lease and the pins in one directory that several accounts on the
+machine share -- a CI runner's user next to the person at the bench -- so each
+sees the other's claims. That directory is trusted as a group's: setgid, owned
+by a group this process is in, nothing for others. The trust boundary is that
+group; whoever is in it can claim, release and drive the board.
 The file holds ``{"pid", "purpose", "port", "ts"}`` so ``doctor`` and the
 ``PORT_BUSY`` error can say *who* has the port and *why*. A lock whose pid is
 no longer alive is stale and reclaimed with a log line; no psutil needed.
@@ -27,8 +34,96 @@ _log = logging.getLogger("crosspad_hil.locks")
 _RECLAIM_ATTEMPTS = 3
 
 
-def default_lock_dir() -> Path:
-    """``$XDG_RUNTIME_DIR/crosspad-hil`` when set, else ``<tmp>/crosspad-hil-<uid>``."""
+SHARED_ENV = "CROSSPAD_HIL_SHARED_DIR"
+SHARED_DIR_MODE = 0o2770
+SHARED_FILE_MODE = 0o660
+PRIVATE_FILE_MODE = 0o600
+
+
+def shared_root() -> Path | None:
+    """``$CROSSPAD_HIL_SHARED_DIR``, or None when this machine's bench is one user's."""
+    env = os.environ.get(SHARED_ENV, "").strip()
+    return Path(env) if env else None
+
+
+def is_shared(path: Path) -> bool:
+    """True when ``path`` is the shared directory or lies under it (no link resolved)."""
+    root = shared_root()
+    if root is None or not hasattr(os, "getuid"):
+        return False
+    path = Path(os.path.abspath(path))
+    root = Path(os.path.abspath(root))
+    return path == root or root in path.parents
+
+
+def file_mode(path: Path) -> int:
+    """The mode a state file under ``path``'s directory is written with."""
+    return SHARED_FILE_MODE if is_shared(path) else PRIVATE_FILE_MODE
+
+
+def _our_gids() -> set[int]:
+    return {os.getegid(), *os.getgroups()}
+
+
+def _shared_dir_error(directory: Path, why: str) -> HilError:
+    return HilError(ENV, f"shared dir {directory} is not safe to trust: {why}",
+                    hint=(f"make it setgid, of a group this user is in, nothing for others: "
+                          f"sudo chgrp <group> {directory} && sudo chmod 2770 {directory}"),
+                    reason="unsafe_shared_dir", path=str(directory))
+
+
+def shared_dir(directory: Path) -> Path:
+    """``directory`` under ``$CROSSPAD_HIL_SHARED_DIR``, made if missing, as a
+    real directory of a group this process is in, setgid and closed to others
+    -- or HilError(ENV). The root itself is never made here: it is set up once
+    by an administrator (see the README); its subdirectories are made by
+    whichever member gets there first and inherit its group."""
+    directory = Path(directory)
+    root = shared_root()
+    if root is None:
+        raise _shared_dir_error(directory, f"${SHARED_ENV} is not set")
+    if Path(os.path.abspath(directory)) != Path(os.path.abspath(root)):
+        shared_dir(directory.parent)
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            os.chmod(directory, SHARED_DIR_MODE)
+    try:
+        st = os.lstat(directory)
+    except FileNotFoundError:
+        raise _shared_dir_error(directory, "missing") from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise _shared_dir_error(directory, "a link, or not a directory")
+    if st.st_gid not in _our_gids():
+        raise _shared_dir_error(directory, f"group {st.st_gid} is not one of this user's")
+    if st.st_mode & stat.S_IRWXO:
+        raise _shared_dir_error(directory, "open to others")
+    if not st.st_mode & stat.S_ISGID or not st.st_mode & stat.S_IWGRP:
+        raise _shared_dir_error(directory, "not setgid and group-writable")
+    return directory
+
+
+def trusted_file(st: os.stat_result) -> bool:
+    """A file to read state from: ours in a private dir; in the shared dir any
+    member's, never a link and never open to others."""
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    if st.st_uid == os.getuid():
+        return True
+    return is_shared_stat(st)
+
+
+def is_shared_stat(st: os.stat_result) -> bool:
+    return (shared_root() is not None and st.st_gid in _our_gids()
+            and not st.st_mode & stat.S_IRWXO)
+
+
+def user_lock_dir() -> Path:
+    """This user's own runtime dir: ``$XDG_RUNTIME_DIR/crosspad-hil`` when set,
+    else ``<tmp>/crosspad-hil-<uid>``. For state no other account may share
+    (the desktop's audio defaults)."""
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg:
         return Path(xdg) / "crosspad-hil"
@@ -41,6 +136,13 @@ def default_lock_dir() -> Path:
         except Exception:  # noqa: BLE001 - no user database, nothing better to key on
             uid = "user"
     return Path(tempfile.gettempdir()) / f"crosspad-hil-{uid}"
+
+
+def default_lock_dir() -> Path:
+    """``<shared dir>/run`` when ``$CROSSPAD_HIL_SHARED_DIR`` is set, else this
+    user's own (``user_lock_dir``)."""
+    root = shared_root()
+    return root / "run" if root is not None else user_lock_dir()
 
 
 def lock_file_name(port: str) -> str:
@@ -92,6 +194,8 @@ def private_lock_dir(directory: Path) -> Path:
     sticky and $XDG_RUNTIME_DIR is the user's own.
     """
     directory = Path(directory)
+    if is_shared(directory):
+        return shared_dir(directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
     try:
         directory.mkdir(mode=0o700)
@@ -144,7 +248,8 @@ class PortLock:
         for _attempt in range(_RECLAIM_ATTEMPTS):
             try:
                 fd = os.open(str(self.path),
-                             os.O_CREAT | os.O_EXCL | os.O_WRONLY | _NOFOLLOW, 0o600)
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY | _NOFOLLOW,
+                             file_mode(self.lock_dir))
             except FileExistsError:
                 holder = _read_holder(self.path)
                 if holder is not None and pid_alive(int(holder["pid"])):
@@ -173,6 +278,8 @@ class PortLock:
                 except FileNotFoundError:
                     pass
                 continue
+            if is_shared(self.lock_dir):
+                os.fchmod(fd, SHARED_FILE_MODE)  # past the umask: the group reads it
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(payload)
             self._held = True

@@ -38,6 +38,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from . import locks
 from .errors import BAD_ARGS, BENCH_BUSY, HilError
 
 _log = logging.getLogger("crosspad_hil.bench")
@@ -68,12 +69,17 @@ _FILE_VERSION = 1
 
 
 def default_bench_path() -> Path:
-    """``$CROSSPAD_HIL_BENCH``, else ``$XDG_STATE_HOME/crosspad-hil/bench.json``
-    (``~/.local/state/...``). Not the runtime dir: the history of what was left
-    on the board is worth keeping across a reboot."""
+    """``$CROSSPAD_HIL_BENCH``, else ``<shared dir>/bench.json`` with
+    ``$CROSSPAD_HIL_SHARED_DIR`` (every account at the bench sees one lease),
+    else ``$XDG_STATE_HOME/crosspad-hil/bench.json`` (``~/.local/state/...``).
+    Not the runtime dir: the history of what was left on the board is worth
+    keeping across a reboot."""
     env = os.environ.get(BENCH_ENV)
     if env:
         return Path(env)
+    root = locks.shared_root()
+    if root is not None:
+        return root / "bench.json"
     state = os.environ.get("XDG_STATE_HOME")
     base = Path(state) if state else Path.home() / ".local" / "state"
     return base / "crosspad-hil" / "bench.json"
@@ -107,11 +113,24 @@ def _ttl(ttl_s: float | int | None) -> float:
     return float(min(max(float(ttl_s), MIN_TTL_S), MAX_TTL_S))
 
 
+def _share(fd: int, path: Path) -> None:
+    """Under the shared dir the group reads and writes what this user made
+    (mkstemp and open() leave 0600 / the umask's mode)."""
+    if not locks.is_shared(path.parent):
+        return
+    if os.fstat(fd).st_uid == os.getuid():
+        os.fchmod(fd, locks.SHARED_FILE_MODE)
+
+
 @contextmanager
 def _exclusive(path: Path) -> Iterator[None]:
     """Exclusive advisory lock on ``path`` (flock on POSIX, msvcrt on Windows)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if locks.is_shared(path.parent):
+        locks.shared_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as fh:
+        _share(fh.fileno(), path)
         if sys.platform == "win32":  # pragma: no cover - exercised on Windows only
             import msvcrt
 
@@ -182,6 +201,7 @@ class Bench:
     def _save(self, data: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=self.path.name + ".", dir=str(self.path.parent))
+        _share(fd, self.path)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, indent=2, sort_keys=True)
