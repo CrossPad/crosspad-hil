@@ -93,3 +93,45 @@ systemctl --user restart crosspad-midi-hub.service   # after upgrading crosspad-
 
 A client that finds no hub starts one (`midi hub run`, detached) and waits up
 to 3 s for it.
+
+## Several accounts at one bench
+
+The lease, the port locks, the hub's socket and the pins journal are each
+user's own by default, and a directory owned by another account is refused. A
+CI runner that runs as its own user next to the person at the bench would
+then see none of their claims and could flash the board in the middle of a
+test. `CROSSPAD_HIL_SHARED_DIR` puts all four in one directory those accounts
+share:
+
+| What | Per user (default) | Shared |
+|---|---|---|
+| port locks, hub socket and endpoint | `$XDG_RUNTIME_DIR/crosspad-hil/` | `<dir>/run/` |
+| bench lease | `$XDG_STATE_HOME/crosspad-hil/bench.json` | `<dir>/bench.json` |
+| pins journal | `$XDG_STATE_HOME/crosspad-hil/pins.json` | `<dir>/pins.json` |
+
+`CROSSPAD_HIL_BENCH` and `CROSSPAD_HIL_PINS` still win over both. The audio
+defaults hold stays per user: it is about that user's desktop.
+
+The directory is trusted as a group's: setgid, owned by a group this process
+is in, group-writable, nothing for others; anything else is `ENV`
+(`unsafe_shared_dir`) with the command that fixes it. crosspad-hil never makes
+the root; it makes `run/` inside it and writes its files `0660`. Set it up
+once, as root:
+
+```bash
+sudo groupadd crosspad-bench
+sudo usermod -aG crosspad-bench,dialout <you>
+sudo usermod -aG crosspad-bench,dialout <runner user>
+sudo install -d -m 2770 -g crosspad-bench /var/lib/crosspad-bench
+```
+
+then set `CROSSPAD_HIL_SHARED_DIR=/var/lib/crosspad-bench` for **every**
+process of every account that touches the board (a login session:
+`~/.config/environment.d/`; the hub's and the audio nodes' systemd user units;
+a runner: its `.env` or the job's env), and log in again for the new groups.
+One account without it keeps its own lease and is invisible to the rest.
+
+The trust boundary is the group: any member can claim, release, force and
+drive the board, and the hub of one member serves the others. Whoever's hub
+starts first serves everyone; restarting your own `crosspad-midi-hub.service`
+takes the socket over.

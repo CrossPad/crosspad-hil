@@ -177,13 +177,13 @@ class NodeSet:
 
 DEFAULT_APPS = ("FL Studio",)
 
-HOLD_DIR = "defaults-holds"     # under the lock dir, this user's alone (0700)
+HOLD_DIR = "defaults-holds"     # under this user's own lock dir (0700), never the shared one
 DEFAULT_KEYS = ("default.audio.sink", "default.audio.source")
 
 
 def _hold_dir(lock_dir: Path | None) -> Path:
-    from crosspad_hil.locks import default_lock_dir
-    return (lock_dir if lock_dir is not None else default_lock_dir()) / HOLD_DIR
+    from crosspad_hil.locks import user_lock_dir
+    return (lock_dir if lock_dir is not None else user_lock_dir()) / HOLD_DIR
 
 
 def hold_defaults(log: Callable[[str], None] | None = None, *, lock_dir: Path | None = None,

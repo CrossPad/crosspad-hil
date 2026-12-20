@@ -11,7 +11,9 @@ not keep, and the next run -- any run that pins the same setting, or the
 bench's normalising step -- keeps it first.
 
 One small JSON file, ``{device_id: {key: previous}}``, next to the bench lease
-(``$XDG_STATE_HOME/crosspad-hil/pins.json``, or ``$CROSSPAD_HIL_PINS``).
+(``$XDG_STATE_HOME/crosspad-hil/pins.json``, ``<shared dir>/pins.json`` with
+``$CROSSPAD_HIL_SHARED_DIR``, or ``$CROSSPAD_HIL_PINS``): a promise a CI
+account left is kept by the person at the bench, and the other way round.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from crosspad_hil import verbs
+from crosspad_hil import locks, verbs
 from crosspad_hil.cdc import CdcLink
 from crosspad_hil.errors import HilError
 
@@ -35,6 +37,9 @@ def default_path() -> Path:
     env = os.environ.get(PINS_ENV)
     if env:
         return Path(env)
+    root = locks.shared_root()
+    if root is not None:
+        return root / "pins.json"
     state = os.environ.get("XDG_STATE_HOME")
     base = Path(state) if state else Path.home() / ".local" / "state"
     return base / "crosspad-hil" / "pins.json"
@@ -42,8 +47,8 @@ def default_path() -> Path:
 
 def _load(path: Path) -> dict[str, dict[str, Any]]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(locks.read_text(path))
+    except (OSError, ValueError, HilError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -51,6 +56,8 @@ def _load(path: Path) -> dict[str, dict[str, Any]]:
 def _save(path: Path, data: dict[str, dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    if locks.is_shared(path.parent):
+        os.fchmod(fd, locks.SHARED_FILE_MODE)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, sort_keys=True)
     os.replace(tmp, path)

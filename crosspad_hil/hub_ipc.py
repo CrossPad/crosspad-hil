@@ -8,7 +8,9 @@ on 127.0.0.1 with a random token, since a loopback port is open to every local
 user. `hub.json` (0600) says which.
 
 Both ends trust the endpoint only in a directory this user owns and nobody
-else can write (`<tmp>/crosspad-hil-<uid>` is a guessable name another user
+else can write -- or, with ``$CROSSPAD_HIL_SHARED_DIR``, in the group directory
+``locks.shared_dir`` accepts, where the socket is the group's (0660) and any
+member's hub serves any member (`<tmp>/crosspad-hil-<uid>` is a guessable name another user
 could create first), and a client that has not said hello gets bounded lines, HELLO_TIMEOUT_S in
 all, and only MAX_PENDING_HELLO of them wait at once.
 """
@@ -27,6 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from crosspad_hil import locks
 from crosspad_hil.errors import ALL_CODES, ENV, HilError
 from crosspad_hil.locks import default_lock_dir
 
@@ -56,7 +59,10 @@ def _unsafe(path: Path, why: str) -> HilError:
 
 
 def private_dir(d: Path) -> Path:
-    """Create ``d`` owner-only, or accept it only when it is a real directory of ours."""
+    """Create ``d`` owner-only, or accept it only when it is a real directory of
+    ours; under the shared dir, the group's (``locks.shared_dir``)."""
+    if locks.is_shared(d):
+        return locks.shared_dir(d)
     d.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
     if os.name == "nt":
         return d
@@ -74,7 +80,10 @@ def _owned_file(path: Path) -> None:
     if os.name == "nt":
         return
     st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+    if locks.is_shared(path.parent):
+        if not locks.trusted_file(st):
+            raise _unsafe(path, "a link, or open to others")
+    elif stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
         raise _unsafe(path, "a link, or owned by someone else")
 
 
@@ -86,7 +95,10 @@ def _write_private(path: Path, text: str) -> None:
     except FileNotFoundError:
         pass
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tmp), flags, PRIVATE_MODE)
+    mode = locks.file_mode(path.parent)
+    fd = os.open(str(tmp), flags, mode)
+    if os.name != "nt":
+        os.fchmod(fd, mode)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
     os.replace(tmp, path)
@@ -150,7 +162,7 @@ class Server:
             except FileNotFoundError:
                 pass
             srv: socketserver.BaseServer = socketserver.ThreadingUnixStreamServer(str(path), _H)
-            os.chmod(path, PRIVATE_MODE)
+            os.chmod(path, locks.file_mode(self._dir))
             info = {"kind": "unix", "path": str(path), "pid": os.getpid()}
         else:
             srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _H)
