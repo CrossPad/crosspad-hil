@@ -8,7 +8,9 @@ the bridge turns it into EN/IO0), captures the boot log and asserts:
   * no Guru Meditation / abort / assert / boot loop (`fatal_patterns`),
   * every function the firmware replaces at link time was called (CDC
     `WRAP_STATS` after the boot; the card's write wrap after one directory
-    made and removed on the card; see WRAPS_NOT_CHECKED below).
+    made and removed on the card; see WRAPS_NOT_CHECKED below),
+  * the full kit has the internal RAM its WiFi radio needs to start (CDC
+    `WIFI_STATUS` and `MEM`; see WIFI_START_BYTES below).
 
 Exit code 0 = PASS, 1 = FAIL, 2 = no boot banner at all / flash failed.
 """
@@ -20,7 +22,13 @@ from typing import Any
 
 from crosspad_hil import verbs
 from crosspad_hil.console import BootResult
-from crosspad_hil.errors import NO_CDC_IN_AUDIO_MODE, TIMEOUT, UNKNOWN_VERB, HilError
+from crosspad_hil.errors import (
+    NO_CDC_IN_AUDIO_MODE,
+    NOT_SUPPORTED,
+    TIMEOUT,
+    UNKNOWN_VERB,
+    HilError,
+)
 from crosspad_hil.knowledge import load as load_knowledge
 from crosspad_hil.ota import flash
 from crosspad_hil.scenarios import register
@@ -56,6 +64,15 @@ WRITE_PROBE_DIR = "/sdcard/.hil_wrap_probe"
 # without a line end, so it arrives glued to the front of the next reply.
 ECHO_PROBE_VERB = "CDC_STATS"
 
+# What the first WiFi start asks of internal RAM (platform-idf main/wifi_link.cpp:
+# kWifiMinInternalTotal + kControlTaskBytes + kNetStackBytes). Under it every
+# start is refused with no_mem and the board looks fine otherwise: v1.2.0 and
+# v1.2.1 went out like that. The margin is what an evening of use may take.
+WIFI_START_BYTES = 48128 + 6188 + 10680
+WIFI_MARGIN_BYTES = 8192
+# The kits that are one app hold their RAM themselves.
+WIFI_KIT = "full"
+
 @dataclass
 class Params:
     flash: str | None = field(
@@ -70,6 +87,11 @@ class Params:
         default=True,
         metadata={"help": "after the boot, read WRAP_STATS over CDC and fail on a linker "
                           "wrap that was never called"},
+    )
+    wifi_ram: bool = field(
+        default=True,
+        metadata={"help": "after the boot, fail when the full kit has too little internal RAM "
+                          "for the WiFi radio to start"},
     )
 
 
@@ -200,6 +222,51 @@ def _wraps_summary(wraps: dict[str, Any] | None) -> list[str]:
     return lines
 
 
+def evaluate_wifi_ram(status: dict[str, Any], mem: dict[str, Any]) -> dict[str, Any]:
+    """Whether the radio fits: judged on what was free when a start was asked
+    for in this boot, else on what is free now. A radio that is on holds its
+    memory, so `MEM` says nothing then."""
+    free = int(status.get("int_init") or 0) or int(mem["int_free"])
+    room = free - WIFI_START_BYTES
+    refused = status.get("state") == "failed" and status.get("fail") == "no_mem"
+    return {"free": free, "room": room, "refused": refused,
+            "ok": not refused and room >= WIFI_MARGIN_BYTES}
+
+
+def check_wifi_ram(ctx: Context) -> dict[str, Any]:
+    """Read and judge the RAM left for WiFi; never raises, like check_wraps()."""
+    try:
+        link = ctx.open_cdc()
+        try:
+            kit = next((s["kit"] for s in verbs.fw_slots(link)["slots"] if s["running"]), None)
+            if kit != WIFI_KIT:
+                return {"skipped": f"the running firmware is the {kit} kit"}
+            return evaluate_wifi_ram(verbs.wifi_status(link), verbs.mem(link))
+        finally:
+            link.close()
+    except HilError as e:
+        if e.code == NO_CDC_IN_AUDIO_MODE:
+            return {"skipped": "no CDC endpoint in the MIDI+UAC2 profile"}
+        if e.code in (UNKNOWN_VERB, NOT_SUPPORTED):
+            return {"skipped": "this firmware has no FW_SLOTS or WIFI_STATUS"}
+        return {"error": f"{e.code}: {e.message}",
+                "exit_code": 2 if e.code in ENV_EXIT_CODES else 1}
+
+
+def _wifi_ram_summary(ram: dict[str, Any] | None) -> list[str]:
+    if ram is None:
+        return []
+    if "error" in ram:
+        return [f"WIFI RAM FAILED: {ram['error']}"]
+    if "skipped" in ram:
+        return [f"note: RAM for WiFi not checked: {ram['skipped']}"]
+    where = (f"{ram['free']} B of internal RAM free, a start needs {WIFI_START_BYTES} "
+             f"({ram['room']:+d}, at least {WIFI_MARGIN_BYTES:+d} wanted)")
+    if ram["refused"]:
+        return [f"WIFI DOES NOT START: no_mem; {where}"]
+    return [f"wifi ram: {where}"] if ram["ok"] else [f"TOO LITTLE RAM FOR WIFI: {where}"]
+
+
 def _summary(data: dict[str, Any]) -> str:
     """The lines hil_smoke.main printed in non-JSON mode."""
     lines: list[str] = []
@@ -214,6 +281,7 @@ def _summary(data: dict[str, Any]) -> str:
     if data["bootloops"]:
         lines.append(f"BOOT LOOP: device reset {data['bootloops']} extra time(s)")
     lines.extend(_wraps_summary(data.get("wraps")))
+    lines.extend(_wifi_ram_summary(data.get("wifi_ram")))
     lines.append("HIL SMOKE: PASS" if data["pass"] else "HIL SMOKE: FAIL")
     return "\n".join(lines)
 
@@ -222,7 +290,7 @@ class SmokeScenario:
     name = "smoke"
     Params = Params
     description = ("reset, capture the boot log, check markers / E-lines / fatals / boot loops, "
-                   "then that every linker wrap was called")
+                   "then that every linker wrap was called and that WiFi has the RAM to start")
 
     def run(self, ctx: Context, params: Params, progress: Progress) -> Report:
         try:
@@ -302,6 +370,18 @@ class SmokeScenario:
                 if not _wraps_ok(wraps):
                     data["pass"] = False
                     exit_code = int(wraps.get("exit_code", 1))
+            if params.wifi_ram and data["pass"]:
+                wraps = data.get("wraps", {})
+                # Older than WRAP_STATS, and it may answer an unknown verb with
+                # nothing at all; without a CDC endpoint the wraps said so.
+                ram = ({"skipped": "this firmware is too old to say"}
+                       if wraps.get("supported") is False
+                       else {"skipped": wraps["skipped"]} if "skipped" in wraps
+                       else check_wifi_ram(ctx))
+                data["wifi_ram"] = ram
+                if "error" in ram or not ram.get("ok", True):
+                    data["pass"] = False
+                    exit_code = int(ram.get("exit_code", 1))
             progress(4, 4, "done")
             return Report(
                 passed=data["pass"],

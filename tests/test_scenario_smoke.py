@@ -152,7 +152,7 @@ def test_missing_marker_fails(tmp_path: Path) -> None:
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=2), base.Progress())
     assert report.passed is False
     # A boot that failed is the finding: the board is not asked about its wraps.
-    assert "wraps" not in report.data
+    assert "wraps" not in report.data and "wifi_ram" not in report.data
     assert ctx.opened_paths == [CONSOLE_PATH]  # type: ignore[attr-defined]
     assert report.exit_code == 1
     assert report.data["pass"] is False
@@ -266,7 +266,7 @@ def test_healthy_boot_reports_every_wrap_called(tmp_path: Path) -> None:
     assert wraps["zero"] == []
     assert wraps["calls"]["sdmmc_read_sectors"] == 1630
     assert len(wraps["calls"]) == 7
-    assert ctx.opened_paths == [CONSOLE_PATH, CDC_PATH]  # type: ignore[attr-defined]
+    assert ctx.opened_paths == [CONSOLE_PATH, CDC_PATH, CDC_PATH]  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize("name", ["dcd_event_handler", "lv_malloc_core", "lv_realloc_core",
@@ -349,11 +349,11 @@ def test_firmware_whose_echo_has_no_line_end_passes_with_a_note(tmp_path: Path) 
     assert cdc.written[-2:] == ["WRAP_STATS", "CDC_STATS"]
 
 
-def test_no_wraps_param_leaves_the_cdc_port_alone(tmp_path: Path) -> None:
+def test_without_both_checks_smoke_leaves_the_cdc_port_alone(tmp_path: Path) -> None:
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD)
-    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5, wraps=False), base.Progress())
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5, wraps=False, wifi_ram=False), base.Progress())
     assert report.passed is True
-    assert "wraps" not in report.data
+    assert "wraps" not in report.data and "wifi_ram" not in report.data
     assert ctx.opened_paths == [CONSOLE_PATH]  # type: ignore[attr-defined]
 
 
@@ -424,7 +424,8 @@ def test_a_boot_that_wrote_nothing_gets_a_card_write_first(tmp_path: Path) -> No
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is True
     assert report.data["wraps"]["calls"]["sdmmc_write_sectors"] == 10
-    assert cdc.written[-4:] == ["WRAP_STATS", MKDIR[0], RMDIR[0], "WRAP_STATS"]
+    first = cdc.written.index("WRAP_STATS")
+    assert cdc.written[first:first + 4] == ["WRAP_STATS", MKDIR[0], RMDIR[0], "WRAP_STATS"]
 
 
 def test_write_wrap_still_at_zero_after_a_card_write_fails(tmp_path: Path) -> None:
@@ -455,3 +456,53 @@ def test_card_that_refuses_the_write_leaves_the_write_wrap_unchecked(tmp_path: P
     assert report.passed is True
     assert list(report.data["wraps"]["not_checked"]) == ["sdmmc_write_sectors"]
     assert "the card write that runs it failed" in report.summary
+
+
+# ── internal RAM for the WiFi radio ──────────────────────────────────────
+
+
+def wifi_cdc(status: str, int_free: int, kit: str = "full") -> FakeSerial:
+    return FakeSerial([
+        APPS, ("WRAP_STATS", HEALTHY_WRAPS),
+        ("FW_SLOTS", ["FWSLOT: slot=A running=0 state=confirmed pkg=- ver=1.2.1 kit=full",
+                      f"FWSLOT: slot=B running=1 state=confirmed pkg=- ver=1.2.2 kit={kit}",
+                      "FWSLOT: rollback=1"]),
+        ("WIFI_STATUS", f'WIFI: {status} enabled=1'),
+        ("MEM", f"MEM: int_free={int_free} int_largest=23540 int_min=46727 "
+                "psram_free=2711376 psram_largest=2555892")], timeout=0.01)
+
+
+OFF = 'state=off ssid="" rssi=0 ip=0.0.0.0 leases=0 fail=none reason=0'
+
+
+@pytest.mark.parametrize(("status", "int_free", "passes", "says"), [
+    # v1.2.1's image (dev_fd00, 2026-12-22): refused, and the board fine otherwise.
+    ('state=failed ssid="" rssi=0 ip=0.0.0.0 leases=0 fail=no_mem reason=0 int_init=60699',
+     60699, False, "WIFI DOES NOT START: no_mem"),
+    # The same image with no network saved: nothing asked for the radio.
+    (OFF, 60699, False, "TOO LITTLE RAM FOR WIFI"),
+    # It starts, but the next few kB of statics would end that.
+    ('state=up ssid="x" rssi=-20 ip=10.0.0.2 leases=1 fail=none reason=0 int_init=68303',
+     33395, False, "TOO LITTLE RAM FOR WIFI"),
+    # The radio is on and holds its memory: what was free at its start counts.
+    ('state=up ssid="x" rssi=-20 ip=10.0.0.2 leases=1 fail=none reason=0 int_init=80859',
+     45955, True, "wifi ram: 80859 B"),
+    (OFF, 86247, True, "wifi ram: 86247 B"),
+    # A failure that is not memory is not this check's.
+    ('state=failed ssid="x" rssi=0 ip=0.0.0.0 leases=0 fail=auth reason=15 int_init=80859',
+     80000, True, "wifi ram: 80859 B"),
+])
+def test_ram_for_wifi(tmp_path: Path, status: str, int_free: int, passes: bool,
+                      says: str) -> None:
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, wifi_cdc(status, int_free))
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
+    assert report.passed is passes, report.summary
+    assert report.exit_code == (0 if passes else 1)
+    assert says in report.summary
+
+
+def test_a_kit_of_one_app_is_not_asked_for_wifi_ram(tmp_path: Path) -> None:
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, wifi_cdc(OFF, 5000, kit="doom"))
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
+    assert report.passed is True
+    assert "not checked: the running firmware is the doom kit" in report.summary

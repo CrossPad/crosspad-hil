@@ -461,9 +461,15 @@ class KitChurnScenario:
         ctx.log(f"rapid mode: a kit request every {interval:.2f}s for {p.rounds} requests, "
                 "without waiting for any of them")
 
+        # The burst ends on a kit it asked for nowhere else: settling on that one
+        # proves the last request was served. Ending on a repeat, a dropped
+        # request and a served one look the same.
+        around = cycle[:-1] if len(cycle) >= 3 else cycle
         for rnd in range(1, p.rounds + 1):
             ctx.check_cancelled()
-            target = cycle[rnd % len(cycle)]
+            target = around[rnd % len(around)]
+            if rnd == p.rounds and around is not cycle:
+                target = cycle[-1]
             # Fire and forget: the point is to meet a busy loader, and an OK
             # here would not be this command's anyway.
             link.send(f"KIT_LOAD {target}")
