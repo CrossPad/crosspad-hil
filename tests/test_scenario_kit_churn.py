@@ -53,6 +53,7 @@ class KitDevice(FakeSerial):
         self.free = 7
         self.stuck = False
         self.drop_pending = False
+        self.fast = False             # every load owed is done before anyone polls
         self.crash_on_kit: int | None = None
         # The native engine behind SMPL_ENGINE. "follow": it takes every kit
         # that becomes current (after `take_polls` SMPL_ENGINE polls in
@@ -100,7 +101,7 @@ class KitDevice(FakeSerial):
         self.console.feed([f"I (4242) hil_control: {text}"])
 
     def _status(self) -> str:
-        if self.loading_left > 0 and not self.stuck:
+        while self.loading_left > 0 and not self.stuck:
             self.loading_left -= 1
             if self.loading_left == 0:
                 self.current = self.target
@@ -108,6 +109,8 @@ class KitDevice(FakeSerial):
                     self.target = self.pending
                     self.loading_left = self.load_polls
                 self.pending = -1
+            if not self.fast:
+                break
         name = KITS[self.current] if self.current >= 0 else "-"
         loading = 1 if self.loading_left > 0 else 0
         return f"KITSTATUS: current={self.current} loading={loading} pending={self.pending} name={name}"
@@ -407,11 +410,11 @@ def test_rapid_mode_settles_on_last_logged_kit(tmp_path: Path) -> None:
     assert d["rounds"] == []
     r = d["rapid"]
     assert r["interval_s"] == 0.02
-    # round n asks for cycle[n % 4]: 1,2,3,0,1,2
-    assert r["requested"] == [1, 2, 3, 0, 1, 2]
-    assert r["device_logged"] == [1, 2, 3, 0, 1, 2]
-    assert r["last_logged"] == 2
-    assert r["settled"]["current"] == 2
+    # kits 0-2 around, and the burst ends on kit 3, asked for nowhere else
+    assert r["requested"] == [1, 2, 0, 1, 2, 3]
+    assert r["device_logged"] == [1, 2, 0, 1, 2, 3]
+    assert r["last_logged"] == 3
+    assert r["settled"]["current"] == 3
     assert r["settled"]["loading"] is False and r["settled"]["pending"] == -1
     assert r["peak"] == 12000
     # first request met an idle loader, the other five were queued
@@ -425,11 +428,21 @@ def test_rapid_mode_fails_when_pending_request_is_dropped(tmp_path: Path) -> Non
     assert not rep.passed
     assert rep.exit_code == 1
     r = rep.data["rapid"]
-    assert r["last_logged"] == 1          # requested 1,2,3,0,1 → last logged is 1
-    assert r["settled"]["current"] == 1   # …but only because the first one landed
-    # the coalescing check is on the *sequence*: the device logged 2,3,0 and
-    # never loaded them; the failure text names the mismatch when it exists
-    assert rep.data["failures"]
+    assert r["last_logged"] == 3          # requested 1,2,0,1,3
+    assert r["settled"]["current"] == 1   # only the first one landed
+    assert any("was the last request the device logged" in f for f in rep.data["failures"])
+
+
+def test_a_fast_loader_after_a_burst_that_wraps_is_not_accused(tmp_path: Path) -> None:
+    """dev_fd00, 2026-12-21: 19 requests at 0.4 s, each load done well before the
+    first poll. The burst ended on a kit it had asked for before, so an idle
+    loader looked like a dropped request."""
+    ctx, dev = make_ctx(tmp_path, load_polls=1)
+    dev.fast = True
+    rep = run(ctx, rounds=19, rapid=0.02, hit_rate=50.0, dwell=0.0, load_timeout=1.0)
+    assert rep.passed, rep.summary
+    assert rep.data["rapid"]["requested"].count(3) == 1
+    assert rep.data["rapid"]["settled"]["current"] == 3
 
 
 def test_rapid_mode_without_stimulus_does_not_judge_silence(tmp_path: Path) -> None:
@@ -461,9 +474,9 @@ def test_rapid_mode_tolerates_console_lines_lost_when_it_settled_on_the_last_req
     rep = run(ctx, rounds=6, rapid=0.02, hit_rate=50.0, dwell=0.0, load_timeout=1.0)
     assert rep.passed, rep.summary
     r = rep.data["rapid"]
-    assert r["requested"] == [1, 2, 3, 0, 1, 2]
+    assert r["requested"] == [1, 2, 0, 1, 2, 3]
     assert len(r["device_logged"]) < 6
-    assert r["settled"]["current"] == 2
+    assert r["settled"]["current"] == 3
     assert r["console_lost_requests"] == 6 - len(r["device_logged"])
 
 
@@ -508,7 +521,7 @@ def test_rapid_mode_checks_the_engine_holds_the_settled_kit(tmp_path: Path) -> N
     ctx, dev = make_ctx(tmp_path, load_polls=1)
     rep = run(ctx, rounds=6, rapid=0.02, hit_rate=50.0, dwell=0.0, load_timeout=1.0)
     assert rep.passed, rep.summary
-    assert rep.data["rapid"]["engine_kit"]["kit"] == 2
+    assert rep.data["rapid"]["engine_kit"]["kit"] == 3
 
     ctx, dev = make_ctx(tmp_path, load_polls=1)
     dev.engine_mode = "stale"
