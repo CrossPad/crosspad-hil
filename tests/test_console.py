@@ -418,5 +418,4 @@ def test_close_is_idempotent_and_stops_reader(make_console: Callable[..., Any]) 
 
 
 def test_module_constants() -> None:
-    assert console_mod.READ_CHUNK == 512
     assert console_mod.CONTEXT_LINES == 20

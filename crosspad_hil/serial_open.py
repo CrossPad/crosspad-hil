@@ -39,6 +39,8 @@ if sys.platform.startswith("linux"):
     import fcntl
     import termios
 
+READ_CHUNK = 512
+
 _TIOCMBIC = 0x5417
 _TIOCMBIS = 0x5416
 _TIOCM_DTR = 0x002
@@ -292,6 +294,21 @@ def reset_pulse(ser: Any) -> None:
         time.sleep(0.1)
     finally:
         _set_rts(ser, False)
+
+
+def read_some(ser: Any) -> bytes:
+    """What the port holds, or the first byte to come (b"" after its timeout).
+
+    Not a fixed 512: a full-size read waits for 512 bytes or the port's timeout
+    (0.2 s), and every reply and time stamp in it would be that late.
+    """
+    try:
+        waiting = ser.in_waiting
+    except Exception:  # noqa: BLE001 - a closed port, or a fake without the property
+        waiting = None
+    if not isinstance(waiting, int):   # it cannot say (a test double)
+        return ser.read(READ_CHUNK)
+    return ser.read(min(waiting, 4 * READ_CHUNK) or 1)
 
 
 def open_serial(

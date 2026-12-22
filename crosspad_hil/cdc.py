@@ -34,10 +34,9 @@ from crosspad_hil.errors import BAD_ARGS, NO_DEVICE, NOT_SUPPORTED, TIMEOUT, UNK
 from crosspad_hil.knowledge import load
 from crosspad_hil.locks import PortLock
 from crosspad_hil.parsers import parse_cdc_reply
-from crosspad_hil.serial_open import open_serial
+from crosspad_hil.serial_open import open_serial, read_some
 
 OPEN_SETTLE_S = 0.4  # from hil_kit_churn.py Cdc.__init__: sleep(0.4) then reset_input_buffer()
-READ_CHUNK = 512  # from hil_kit_churn.py Cdc._read_loop: ser.read(512)
 UNMATCHED_RING = 200
 # A reply that continues on lines starting with a space (RESET_LOG's " #1 ..."
 # rows, COREDUMP_INFO's " bt:" / " exc:") sends them right behind its first
@@ -352,7 +351,7 @@ class CdcLink:
             if ser is None:
                 break
             try:
-                chunk = ser.read(READ_CHUNK)
+                chunk = read_some(ser)
             except Exception:  # noqa: BLE001 - SerialException/OSError: port went away
                 break
             if not chunk:
@@ -616,7 +615,6 @@ __all__ = [
     "BURST_SETTLE_S",
     "CDC_DROP_RE",
     "OPEN_SETTLE_S",
-    "READ_CHUNK",
     "UNMATCHED_RING",
     "BurstResult",
     "CdcLink",

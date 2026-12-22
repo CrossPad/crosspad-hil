@@ -34,18 +34,8 @@ from typing import IO, Any
 from crosspad_hil.knowledge import load
 from crosspad_hil.locks import PortLock
 from crosspad_hil.parsers import ConsoleEvent, ConsoleParser
-from crosspad_hil.serial_open import open_serial, reset_pulse
+from crosspad_hil.serial_open import open_serial, read_some, reset_pulse
 
-READ_CHUNK = 512  # from hil_kit_churn.py Console.run: ser.read(512)
-
-
-def _in_waiting(ser: Any) -> int | None:
-    """Bytes the port already holds, or None when the object cannot say (a test double)."""
-    try:
-        n = ser.in_waiting
-    except Exception:  # noqa: BLE001 - a closed port, or a fake without the property
-        return None
-    return int(n) if isinstance(n, int) else None
 EVENT_RING = 10_000
 CONTEXT_LINES = 20
 
@@ -208,12 +198,7 @@ class Console:
             if ser is None:
                 break
             try:
-                # Read what is there, not a fixed 512: a full-size read waits for
-                # 512 bytes or the port timeout (0.2 s), and every line in it would
-                # be stamped that late. One byte first blocks until something comes.
-                waiting = _in_waiting(ser)
-                chunk = ser.read(min(waiting, 4 * READ_CHUNK) if waiting else
-                                 (1 if waiting == 0 else READ_CHUNK))
+                chunk = read_some(ser)
             except Exception:  # noqa: BLE001 - SerialException/OSError: port went away
                 break
             if not chunk:
@@ -468,7 +453,6 @@ class Console:
 __all__ = [
     "CONTEXT_LINES",
     "EVENT_RING",
-    "READ_CHUNK",
     "BootResult",
     "Console",
     "ExpectResult",
