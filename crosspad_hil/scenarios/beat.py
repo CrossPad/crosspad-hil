@@ -562,8 +562,8 @@ class BeatRun:
         try:
             self.click_on(lambda s: s.strip().lower() == "save", settle_s=1.5)
             out["saved_by"] = "dialog"
-        except StepFailed:
-            out["saved_by"] = "none"
+        except StepFailed as exc:
+            out["saved_by"] = f"none ({exc})"
         local = self.pull(self.kit_json_path(), self.ctx.workdir / "kit_after_edit.json")
         kit = json.loads(local.read_text())
         pads = kit["pads"]
@@ -572,7 +572,8 @@ class BeatRun:
             if e["control"] == "PITCH":
                 self.check(
                     p.get("pitch") == e["value"],
-                    f"kit.json pad {e['pad'] + 1} pitch={p.get('pitch')}, want {e['value']}",
+                    f"kit.json pad {e['pad'] + 1} pitch={p.get('pitch')}, want {e['value']}; "
+                    f"saved by: {out['saved_by']}",
                 )
             elif e["control"] == "REV":
                 self.check(p.get("reverse") is True, f"kit.json pad {e['pad'] + 1} not reversed")
@@ -1120,9 +1121,10 @@ class BeatRun:
 
 
 def header_colour(bmp: Path, row: int = 60) -> tuple[int, int, int]:
-    """Median colour of one row of a 24-bit BMP: by default the middle of the
-    settings page's header bar (rows 48..76 under the top bar, which ends at
-    38), painted in the theme colour (the transport bar is not themed)."""
+    """The most vivid colour of one row of a 24-bit BMP: by default the middle of
+    the settings page's header bar (rows 48..76 under the top bar, which ends at
+    38). The theme colour is the bar's, or its text's: with the encoder on it,
+    crosspad-gui 2.25 draws the bar dark."""
     data = bmp.read_bytes()
     off = struct.unpack_from("<I", data, 10)[0]
     w, h = struct.unpack_from("<ii", data, 18)
@@ -1132,8 +1134,7 @@ def header_colour(bmp: Path, row: int = 60) -> tuple[int, int, int]:
     y = row if h < 0 else abs(h) - 1 - row
     base = off + y * stride
     px = [tuple(data[base + x * step + 2 - c] for c in range(3)) for x in range(abs(w))]
-    px.sort(key=lambda p: sum(p))
-    return px[len(px) // 2]
+    return max(px, key=lambda p: (max(p) - min(p), sum(p)))
 
 
 def colour_dist(a: tuple[int, int, int], b: tuple[int, int, int]) -> int:
