@@ -125,11 +125,29 @@ sudo usermod -aG crosspad-bench,dialout <runner user>
 sudo install -d -m 2770 -g crosspad-bench /var/lib/crosspad-bench
 ```
 
-then set `CROSSPAD_HIL_SHARED_DIR=/var/lib/crosspad-bench` for **every**
-process of every account that touches the board (a login session:
-`~/.config/environment.d/`; the hub's and the audio nodes' systemd user units;
-a runner: its `.env` or the job's env), and log in again for the new groups.
-One account without it keeps its own lease and is invisible to the rest.
+and log in again for the new groups. `/var/lib/crosspad-bench` is the default:
+a machine that has that directory is a shared bench for every process on it,
+with or without the variable, so a session started before anybody set it does
+not keep a lease of its own. Set `CROSSPAD_HIL_SHARED_DIR=<dir>` only for a
+root somewhere else, and then for **every** process of every account that
+touches the board (a login session: `~/.config/environment.d/`; the hub's and
+the audio nodes' systemd user units; a runner: its `.env` or the job's env):
+one process without it keeps its own lease and is invisible to the rest.
+`CROSSPAD_HIL_SHARED_DIR=off` (or `none`, `0`) keeps this user's own state on
+such a machine.
+
+A process that is not in the directory's group (a session older than the
+user's membership) is refused with `ENV` and told how to join: log in again,
+or `sg crosspad-bench -c '<command>'`.
+
+One gap is left and is closed from the other side: a process that still runs
+an older crosspad-hil (a long-lived daemon, a second venv) or runs with `off`
+writes its lease into the per-user table. While such a lease is alive, `claim`
+and every board command on the shared table are refused with `BENCH_BUSY`
+naming that table; `force` overrides and is written into the history. Only
+this user's own table can be read, not another account's. `bench status`
+names the table it reads (`path`, `shared`) and lists such leases
+(`other_table`).
 
 The trust boundary is the group: any member can claim, release, force and
 drive the board, and the hub of one member serves the others. Whoever's hub

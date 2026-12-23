@@ -17,6 +17,18 @@ def _private_pins(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_machine_shared_dir(tmp_path_factory, monkeypatch):
+    """A machine set up as a shared bench (/var/lib/crosspad-bench, or the
+    variable in this shell) must not pull the tests into its real lease, locks
+    and hub."""
+    from crosspad_hil import locks
+
+    monkeypatch.delenv(locks.SHARED_ENV, raising=False)
+    monkeypatch.setattr(locks, "DEFAULT_SHARED_DIR",
+                        tmp_path_factory.mktemp("no-shared") / "absent")
+
+
+@pytest.fixture(autouse=True)
 def _no_hub_by_default(monkeypatch, request):
     """Every test talks to its fakes directly unless it is marked `uses_hub`:
     without this, an unmarked test would autostart a real hub."""

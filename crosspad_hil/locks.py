@@ -40,10 +40,38 @@ SHARED_FILE_MODE = 0o660
 PRIVATE_FILE_MODE = 0o600
 
 
+# Where the README has an administrator make the shared root. A machine that
+# has it is a shared bench for every process on it, whatever its environment:
+# a session started before the variable reached its login would otherwise keep
+# a lease, locks and a hub of its own that the rest never see.
+DEFAULT_SHARED_DIR = Path("/var/lib/crosspad-bench")
+# $CROSSPAD_HIL_SHARED_DIR values that mean "this user's own state, even here".
+SHARED_OFF = ("off", "none", "0")
+
+
 def shared_root() -> Path | None:
-    """``$CROSSPAD_HIL_SHARED_DIR``, or None when this machine's bench is one user's."""
+    """``$CROSSPAD_HIL_SHARED_DIR``; unset, ``DEFAULT_SHARED_DIR`` when this
+    machine has it; None when the bench is one user's (no such directory, or
+    the variable is one of ``SHARED_OFF``)."""
     env = os.environ.get(SHARED_ENV, "").strip()
-    return Path(env) if env else None
+    if env.lower() in SHARED_OFF:
+        return None
+    if env:
+        return Path(env)
+    if hasattr(os, "getuid") and DEFAULT_SHARED_DIR.is_dir():
+        return DEFAULT_SHARED_DIR
+    return None
+
+
+def shared_root_source() -> str:
+    """Why ``shared_root`` answers what it does: ``env``, ``default`` (the
+    variable is unset and ``DEFAULT_SHARED_DIR`` exists), ``off`` or ``unset``."""
+    env = os.environ.get(SHARED_ENV, "").strip()
+    if env.lower() in SHARED_OFF:
+        return "off"
+    if env:
+        return "env"
+    return "default" if shared_root() is not None else "unset"
 
 
 def is_shared(path: Path) -> bool:
@@ -65,11 +93,33 @@ def _our_gids() -> set[int]:
     return {os.getegid(), *os.getgroups()}
 
 
-def _shared_dir_error(directory: Path, why: str) -> HilError:
+def _shared_dir_error(directory: Path, why: str, hint: str | None = None) -> HilError:
     return HilError(ENV, f"shared dir {directory} is not safe to trust: {why}",
-                    hint=(f"make it setgid, of a group this user is in, nothing for others: "
-                          f"sudo chgrp <group> {directory} && sudo chmod 2770 {directory}"),
+                    hint=hint or (f"make it setgid, of a group this user is in, nothing for "
+                                  f"others: sudo chgrp <group> {directory} && "
+                                  f"sudo chmod 2770 {directory}"),
                     reason="unsafe_shared_dir", path=str(directory))
+
+
+def _group_name(gid: int) -> str:
+    try:
+        import grp
+
+        return grp.getgrgid(gid).gr_name
+    except (ImportError, KeyError):
+        return str(gid)
+
+
+def _not_in_group_error(directory: Path, gid: int) -> HilError:
+    """The directory is right and this process is not in its group: most often a
+    session older than the user's membership (groups are read at login)."""
+    name = _group_name(gid)
+    return _shared_dir_error(
+        directory, f"group {gid} is not one of this user's",
+        hint=(f"this process is not in group {name}: log in again, or run the command as "
+              f"sg {name} -c '<command>' (a user who is not a member yet: sudo usermod -aG "
+              f"{name} <user>); {SHARED_ENV}=off keeps this user's own lease and locks, "
+              "which the other sessions at this bench do not see"))
 
 
 def shared_dir(directory: Path) -> Path:
@@ -97,7 +147,7 @@ def shared_dir(directory: Path) -> Path:
     if not stat.S_ISDIR(st.st_mode):
         raise _shared_dir_error(directory, "a link, or not a directory")
     if st.st_gid not in _our_gids():
-        raise _shared_dir_error(directory, f"group {st.st_gid} is not one of this user's")
+        raise _not_in_group_error(directory, st.st_gid)
     if st.st_mode & stat.S_IRWXO:
         raise _shared_dir_error(directory, "open to others")
     if not st.st_mode & stat.S_ISGID or not st.st_mode & stat.S_IWGRP:
@@ -180,7 +230,7 @@ def user_lock_dir() -> Path:
 
 
 def default_lock_dir() -> Path:
-    """``<shared dir>/run`` when ``$CROSSPAD_HIL_SHARED_DIR`` is set, else this
+    """``<shared dir>/run`` on a shared bench (``shared_root``), else this
     user's own (``user_lock_dir``)."""
     root = shared_root()
     return root / "run" if root is not None else user_lock_dir()
