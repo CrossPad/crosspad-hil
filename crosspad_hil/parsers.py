@@ -58,6 +58,8 @@ class ConsoleParser:
         # A launcher's board: restarts its own lines announce (markers.yaml).
         self._announced_res: list[re.Pattern[str]] = [
             re.compile(p) for p in k.get("announced_restart", [])]
+        self._withdrawn_res: list[re.Pattern[str]] = [
+            re.compile(p) for p in k.get("announced_restart_withdrawn", [])]
         self._announced_max = int(k.get("announced_restart_max", 0))
         self._launcher_re = re.compile(k["launcher"]) if k.get("launcher") else None
 
@@ -114,17 +116,21 @@ class ConsoleParser:
             self._boot_complete = False
             events.append(ConsoleEvent("reboot", seq, line, {
                 "count": self._reboots, "announced": self._announced}))
-            self._announced = False
-        if self._launcher_re is not None and self._launcher_re.search(line):
-            self._launcher_seen = True
-        # An announced restart closes the count of the boots so far and starts a new one.
-        if any(rx.search(line) for rx in self._announced_res):
-            self._announced_count += 1
-            if self._announced_count <= self._announced_max:
-                self._announced = True
+            # Only here, with the restart seen: it closes the count of the boots
+            # so far and starts a new one.
+            if self._announced:
+                self._announced = False
                 self._loops_before += self._loops()
                 for marker in self._boot_markers:
                     self._markers_seen.pop(marker, None)
+        if self._launcher_re is not None and self._launcher_re.search(line):
+            self._launcher_seen = True
+        # A restart announced and then not done: the next one is nobody's.
+        if self._announced and any(rx.search(line) for rx in self._withdrawn_res):
+            self._announced = False
+        if any(rx.search(line) for rx in self._announced_res):
+            self._announced_count += 1
+            self._announced = self._announced_count <= self._announced_max
         # Boot-loop counting (hil_smoke.evaluate): every boot marker occurrence is counted.
         for marker in self._boot_markers:
             if marker in line:
@@ -149,6 +155,7 @@ class ConsoleParser:
                 self._pending.discard(marker)
         if self._pending == set() and not self._boot_complete:
             self._boot_complete = True
+            self._announced = False
             self._announced_count = 0
             events.append(ConsoleEvent("boot_complete", seq, line, {"missing": []}))
 

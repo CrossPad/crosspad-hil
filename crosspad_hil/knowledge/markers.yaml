@@ -91,6 +91,10 @@ announced_restart:
   - 'boot_handover: launcher image: ESP_OK'                  # a slot gives the board to the launcher
   - 'LAUNCHER: starting slot [AB]'                           # the launcher starts a slot
   - 'LAUNCHER: on trial in slot [AB], installing itself'     # a new launcher copies itself and restarts
+# The restart did not come after all; so says a finished boot, too.
+announced_restart_withdrawn:
+  - 'LAUNCHER: slot [AB-] not started'
+  - 'LAUNCHER: not installed'
 # More than this many in a row without a finished boot between them is a board
 # going round between launcher and slot: from there on they count as a boot loop.
 announced_restart_max: 3

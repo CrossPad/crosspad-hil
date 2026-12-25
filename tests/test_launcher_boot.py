@@ -77,6 +77,24 @@ def test_an_unverified_launcher_announces_nothing() -> None:
     assert p.snapshot()["bootloops"] == 1
 
 
+def test_a_reset_after_a_boot_is_not_covered_by_an_old_announcement() -> None:
+    # The slot said it hands over, could not, and booted; a silent reset later.
+    stays = [*SLOT_HANDS_OVER, *FIRMWARE[1:]]
+    p, events = run(BANNER + stays + RESTART + FIRMWARE)
+    assert p.snapshot()["bootloops"] == 1
+    assert [e.data["announced"] for e in events if e.kind == "reboot"] == [False, False]
+
+
+def test_a_restart_that_did_not_come_covers_no_later_one() -> None:
+    for tail in (
+        [*LAUNCHER, "LAUNCHER: slot A not started"],
+        [*LAUNCHER[:2], "LAUNCHER: on trial in slot B, installing itself", "LAUNCHER: not installed: 3"],
+    ):
+        p, events = run(BANNER + tail + RESTART + FIRMWARE)
+        assert p.snapshot()["bootloops"] == 1, tail[-1]
+        assert [e.data["announced"] for e in events if e.kind == "reboot"] == [False, False]
+
+
 def test_wait_boot_gives_the_launcher_its_countdown(
     make_console: Callable[..., Any],  # noqa: F811
 ) -> None:
