@@ -286,6 +286,31 @@ def test_a_wrap_never_called_fails(tmp_path: Path, name: str) -> None:
     assert "HIL SMOKE: FAIL" in report.summary
 
 
+PUT = ("FS_PUT 2 46ea081f /sdcard/.hil_wrap_file", "FS_READY")
+RMFILE = ("FS_DELETE /sdcard/.hil_wrap_file", "OK")
+NO_FILES = " f_open=0 f_close=0 f_rename=0 f_unlink=0"
+SOME_FILES = " f_open=1 f_close=1 f_rename=1 f_unlink=1"
+
+
+def test_a_boot_that_opened_no_file_is_asked_to_make_one(tmp_path: Path) -> None:
+    """A kit of one app boots without opening a file; its wraps are fine."""
+    cdc = FakeSerial([APPS, ("WRAP_STATS", wraps_line() + NO_FILES), PUT, ("x", "FS_OK 46ea081f"),
+                      RMFILE, ("WRAP_STATS", wraps_line() + SOME_FILES)], timeout=0.01)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
+    assert report.passed is True
+    assert report.data["wraps"]["calls"]["f_open"] == 1
+
+
+def test_a_file_wrap_the_probe_does_not_move_fails(tmp_path: Path) -> None:
+    cdc = FakeSerial([APPS, ("WRAP_STATS", wraps_line() + NO_FILES), PUT, ("x", "FS_OK 46ea081f"),
+                      RMFILE, ("WRAP_STATS", wraps_line() + " f_open=0 f_close=1")], timeout=0.01)
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
+    report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
+    assert report.passed is False
+    assert report.data["wraps"]["zero"] == ["f_open"]
+
+
 def test_a_wrap_the_scenario_does_not_know_is_asserted_too(tmp_path: Path) -> None:
     line = wraps_line() + " ff_mutex_take=0"
     cdc = FakeSerial([APPS, ("WRAP_STATS", line)], timeout=0.01)
@@ -402,7 +427,7 @@ def test_without_a_card_the_card_wraps_are_reported_not_asserted(tmp_path: Path)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is True
     assert report.data["wraps"]["zero"] == []
-    assert set(report.data["wraps"]["not_checked"]) == set(smoke.SD_WRAPS)
+    assert set(report.data["wraps"]["not_checked"]) == set(smoke.SD_WRAPS) - set(smoke.FILE_WRAPS)
     assert ("note: wrap not checked: sdmmc_read_sectors=0 (no card mounted in this boot)"
             in report.summary)
     assert not any(w.startswith("FS_") for w in cdc.written)
