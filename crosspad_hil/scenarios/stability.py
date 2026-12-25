@@ -266,6 +266,8 @@ class Monitor:
             # banner of a run is one the harness caused.
             self.first_banner_seen = True
             self._log("initial boot detected (port-open reset) — monitoring from here")
+        elif ev.data.get("announced"):
+            self._log("launcher and slot handed the board over")
         else:
             uptime = round(now - self.boot_t, 1)
             ctx_path = self.dump_context("reset", ev.seq)
