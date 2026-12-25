@@ -68,21 +68,34 @@ MD_END = "<!-- /bench:status -->"
 _FILE_VERSION = 1
 
 
+def user_bench_path() -> Path:
+    """This user's own table: ``$XDG_STATE_HOME/crosspad-hil/bench.json``
+    (``~/.local/state/...``). Not the runtime dir: the history of what was
+    left on the board is worth keeping across a reboot."""
+    state = os.environ.get("XDG_STATE_HOME")
+    base = Path(state) if state else Path.home() / ".local" / "state"
+    return base / "crosspad-hil" / "bench.json"
+
+
 def default_bench_path() -> Path:
-    """``$CROSSPAD_HIL_BENCH``, else ``<shared dir>/bench.json`` with
-    ``$CROSSPAD_HIL_SHARED_DIR`` (every account at the bench sees one lease),
-    else ``$XDG_STATE_HOME/crosspad-hil/bench.json`` (``~/.local/state/...``).
-    Not the runtime dir: the history of what was left on the board is worth
-    keeping across a reboot."""
+    """``$CROSSPAD_HIL_BENCH``, else ``<shared dir>/bench.json`` on a shared
+    bench (``locks.shared_root``: every account sees one lease), else
+    ``user_bench_path()``."""
     env = os.environ.get(BENCH_ENV)
     if env:
         return Path(env)
     root = locks.shared_root()
     if root is not None:
         return root / "bench.json"
-    state = os.environ.get("XDG_STATE_HOME")
-    base = Path(state) if state else Path.home() / ".local" / "state"
-    return base / "crosspad-hil" / "bench.json"
+    return user_bench_path()
+
+
+def _default_other_path() -> Path | None:
+    """The table a session that missed the shared dir would be writing: this
+    user's own, while the default table is the shared one. None otherwise."""
+    if os.environ.get(BENCH_ENV) or locks.shared_root() is None:
+        return None
+    return user_bench_path()
 
 
 def _hhmm(ts: float | None) -> str:
@@ -166,6 +179,10 @@ class Bench:
                  mode: str | None = None,
                  log: Callable[[str], None] | None = None) -> None:
         self.path = Path(path) if path is not None else default_bench_path()
+        # Read, never written: a lease still alive in this user's own table
+        # (a process running a crosspad-hil from before the shared dir, or with
+        # it switched off) refuses the board here as well.
+        self.other_path = _default_other_path() if path is None else None
         self._lock_path = self.path.with_name(self.path.name + ".lock")
         md = md_path if md_path is not None else os.environ.get(BENCH_MD_ENV)
         self.md_path = Path(md) if md else None
@@ -240,6 +257,57 @@ class Bench:
         dev.setdefault("firmware", None)
         dev.setdefault("free_since", None)
         return dev
+
+    # ----------------------------------------------------------------- the other table
+
+    def _other_leases(self, now: float) -> dict[str, dict]:
+        """Live leases in ``other_path`` by device. A missing or unreadable file
+        holds none: it is somebody else's state, never repaired from here."""
+        if self.other_path is None:
+            return {}
+        try:
+            data = json.loads(self.other_path.read_text(encoding="utf-8"))
+            devices = data["devices"]
+            out = {}
+            for name, dev in devices.items():
+                lease = dev.get("lease")
+                if lease is not None and now < float(lease["expires"]):
+                    out[str(name)] = dict(lease)
+            return out
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {}
+
+    def _other_guard(self, device: str, holder: str | None, op: str, *, force: bool) -> dict | None:
+        """Refuse ``op`` while another holder's lease on ``device`` is alive in
+        the other table. Returns that lease when the op goes ahead over it
+        (``force``, or warn mode), None when there is none."""
+        if self.mode == "off":
+            return None
+        now = self._clock()
+        lease = self._other_leases(now).get(device)
+        if lease is None or (holder is not None and lease.get("holder") == holder):
+            return None
+        msg = (self._busy_message(device, lease, now)
+               + f", in this user's own lease table {self.other_path} (this bench's table is "
+                 f"{self.path}: that session does not use the shared dir)")
+        who = f"you ({holder})" if holder else "this caller (no holder given)"
+        if force:
+            self._log(f"bench: {holder or 'an anonymous caller'} forced {op} on {device} "
+                      f"held by {lease.get('holder')} in {self.other_path}")
+            return lease
+        if self.mode == "warn":
+            self._log(f"bench (warn only): {msg}; {who} may not run {op}")
+            return lease
+        raise HilError(
+            BENCH_BUSY, f"{msg}; {who} may not run {op}",
+            hint=("wait for that session, or restart it so it joins the shared table (a "
+                  "long-running crosspad-hil daemon keeps the code and environment it started "
+                  "with); a lease whose holder is gone ends at its expiry; force=true "
+                  f"overrides and is logged in {device}'s history"),
+            device=device, op=op, queue=[], caller=holder, holder=lease.get("holder"),
+            purpose=lease.get("purpose", ""), since=lease.get("since"),
+            expires=lease.get("expires"), table=str(self.other_path),
+            expires_in_s=round(float(lease["expires"]) - now, 1))
 
     # ----------------------------------------------------------------- rules
 
@@ -353,9 +421,14 @@ class Bench:
         holder = _text(holder, "holder")
         purpose = _text(purpose, "purpose", required=False)
         ttl = _ttl(ttl_s)
+        over_other = self._other_guard(device, holder, "bench.claim", force=force)
         with self._txn() as (data, now, dirty):
             dev = self._dev(data, device)
             dirty[0] = True
+            if over_other is not None and force:
+                self._history(dev, {"kind": "force", "holder": holder,
+                                    "over": f"{over_other.get('holder')} ({self.other_path})",
+                                    "op": "bench.claim", "at": now})
             lease = dev["lease"]
             reserved = self._reserved_for(dev, now)
             if lease is not None and lease["holder"] == holder:
@@ -475,8 +548,15 @@ class Bench:
         holder = (holder or "").strip() or None
         if self.mode == "off":
             return {"allowed": True, "device": device, "mode": "off"}
+        over_other = self._other_guard(device, holder, op, force=force)
         with self._txn() as (data, now, dirty):
             dev = data["devices"].get(device)
+            if over_other is not None and force:
+                dev = self._dev(data, device)
+                self._history(dev, {"kind": "force", "holder": holder or "?",
+                                    "over": f"{over_other.get('holder')} ({self.other_path})",
+                                    "op": op, "at": now})
+                dirty[0] = True
             if dev is None:
                 return {"allowed": True, "device": device, "lease": None}
             dev = self._dev(data, device)
@@ -512,8 +592,8 @@ class Bench:
     def check_all(self, holder: str | None, op: str, *, force: bool = False) -> dict:
         """``check`` against every device that has a lease: for ops (an ST-Link
         flash) that cannot say which board they will touch."""
-        with self._txn() as (data, _now, _dirty):
-            devices = sorted(data["devices"])
+        with self._txn() as (data, now, _dirty):
+            devices = sorted({*data["devices"], *self._other_leases(now)})
         results = [self.check(d, holder, op, force=force) for d in devices]
         return {"allowed": True, "devices": results}
 
@@ -535,7 +615,15 @@ class Bench:
             names = [device] if device is not None else sorted(data["devices"])
             # _dev() may add an empty entry for an unknown device; nothing is written back.
             devices = [self._device_view(n, self._dev(data, n), now, history) for n in names]
-        return {"now": now, "now_at": _hhmm(now), "path": str(self.path), "devices": devices}
+        out: dict[str, Any] = {"now": now, "now_at": _hhmm(now), "path": str(self.path),
+                               "shared": locks.is_shared(self.path.parent), "devices": devices}
+        if self.other_path is not None:
+            out["other_table"] = {
+                "path": str(self.other_path),
+                "leases": [{"device": n, **(self._lease_view(lease, now) or {})}
+                           for n, lease in sorted(self._other_leases(now).items())
+                           if device is None or n == device]}
+        return out
 
     def known_devices(self) -> list[str]:
         with self._txn() as (data, _now, _dirty):
@@ -587,6 +675,17 @@ def render_markdown(status: dict) -> str:
     """The status as the human-readable block BENCH.md carries between its markers."""
     lines = [f"_Generated by crosspad-hil from the bench lease at {status['now_at']}; "
              "do not edit by hand._", ""]
+    if status.get("path"):
+        kind = "shared by every account at this bench" if status.get("shared") \
+            else "this user's own"
+        lines += [f"Lease table: {status['path']} ({kind})", ""]
+    other = status.get("other_table") or {}
+    for lv in other.get("leases") or []:
+        purpose = f" — {lv['purpose']}" if lv.get("purpose") else ""
+        lines += [f"**Also claimed outside this table:** {lv['device']} by {lv['holder']}"
+                  f"{purpose}, lease to {lv['expires_at']}, in {other['path']} (a session "
+                  "that does not use the shared dir; board commands are refused until it ends)",
+                  ""]
     if not status["devices"]:
         lines.append("No board has been claimed yet.")
     for d in status["devices"]:
