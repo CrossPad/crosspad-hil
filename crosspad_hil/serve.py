@@ -1360,8 +1360,27 @@ class Daemon:
         answers. Never starts one."""
         return midi_hub.control_status() or {"running": False}
 
+
+def claim_stdin() -> TextIO:
+    """The request stream on a private descriptor, with fd 0 pointing at the null device.
+
+    A child process inherits fd 0. On Windows a Python child queries that pipe
+    while it starts, and the query blocks for as long as our reader thread sits
+    in a read on the same pipe: every helper we spawn (the USB mode sender, the
+    port probes) hung until its timeout. On any system a child could also eat
+    requests meant for us.
+    """
+    private = os.dup(0)                       # not inheritable (PEP 446)
+    null = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(null, 0)
+    finally:
+        os.close(null)
+    return os.fdopen(private, "r", encoding=sys.stdin.encoding, errors=sys.stdin.errors)
+
+
 def main(argv: list[str] | None = None) -> int:  # pragma: no cover - `crosspad-hil serve` path
-    Daemon(sys.stdin, sys.stdout).run()
+    Daemon(claim_stdin(), sys.stdout).run()
     return 0
 
 

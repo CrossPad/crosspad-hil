@@ -85,7 +85,9 @@ def _send_request_isolated(device: Device, mode: UsbMode) -> None:
     """``python -m crosspad_hil.usbmode <device-id> <mode>`` with a hard timeout."""
     cmd = [sys.executable, "-m", "crosspad_hil.usbmode", device.id, mode.value]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
+        # Never our stdin: a Windows child hangs at start on a pipe another
+        # thread is reading, which looks exactly like a wedged port.
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=SEND_TIMEOUT_S + 5.0, check=False)
     except subprocess.TimeoutExpired as exc:
         raise _wedged(device, mode) from exc

@@ -78,7 +78,10 @@ def _spawn_hub() -> None:
     kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
                               "stderr": subprocess.DEVNULL, "close_fds": True}
     if sys.platform == "win32":
-        kwargs["creationflags"] = (subprocess.DETACHED_PROCESS
+        # Not DETACHED_PROCESS: a venv's python.exe starts the real interpreter
+        # as a child, and a child of a process without a console gets a new,
+        # visible one. A hidden console is inherited instead.
+        kwargs["creationflags"] = (subprocess.CREATE_NO_WINDOW
                                    | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         kwargs["start_new_session"] = True
