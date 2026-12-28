@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -459,3 +461,32 @@ def test_fs_push_runs_under_an_exclusive_op(lock_dir, exclusive_log, monkeypatch
                                "args": {"local": str(f), "remote": "/sdcard/a.txt"}}))
     assert res == {"bytes": 3, "remote": "/sdcard/a.txt"}
     assert seen == [[("take", "fs transfer")]]
+
+
+# A child inheriting the pipe the daemon's reader is blocked on hangs at start on
+# Windows, and may eat requests anywhere: it must see an empty stdin, at once.
+_CLAIM_PROBE = """
+import subprocess, sys, threading, time
+from crosspad_hil.serve import claim_stdin
+requests, got = claim_stdin(), []
+reader = threading.Thread(target=lambda: got.append(requests.readline()))
+reader.start()
+time.sleep(0.3)
+child = subprocess.run([sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"],
+                       capture_output=True, text=True, timeout=15)
+print("child", child.stdout.strip(), flush=True)
+reader.join()
+print("daemon", repr(got[0]), flush=True)
+"""
+
+
+def test_children_get_an_empty_stdin_and_requests_stay_ours():
+    p = subprocess.Popen([sys.executable, "-c", _CLAIM_PROBE], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        first = p.stdout.readline()
+        out, err = p.communicate("request\n", timeout=30)
+    finally:
+        p.kill()
+    assert first.strip() == "child ''", err
+    assert out.strip() == "daemon 'request\\n'"

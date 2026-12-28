@@ -62,7 +62,7 @@ from typing import Any, Protocol
 from crosspad_hil import daw_launcher, fw_catalog, host_report, hub_ipc
 from crosspad_hil.cdc import CdcLink
 from crosspad_hil.devices import HUB_MIDI_NAME, Device, discover, is_esp_midi_name, select
-from crosspad_hil.errors import BAD_ARGS, NO_DEVICE, TIMEOUT, HilError
+from crosspad_hil.errors import BAD_ARGS, NO_DEVICE, NOT_SUPPORTED, TIMEOUT, HilError
 from crosspad_hil.hub_core import HubCore
 from crosspad_hil.locks import PortLock
 from crosspad_hil.midi import (
@@ -758,6 +758,8 @@ def install(exe: str | None = None, *, home: Path | None = None,
     if not exe or not Path(exe).is_absolute():
         raise HilError(BAD_ARGS, f"cannot resolve an absolute crosspad-hil path from {exe!r}",
                        hint="pass --exe /full/path/to/crosspad-hil")
+    if systemctl is None and not shutil.which("systemctl"):
+        raise _no_systemd()
     unit = unit_path(home)
     unit.parent.mkdir(parents=True, exist_ok=True)
     unit.write_text(unit_text(exe))
@@ -778,13 +780,25 @@ def uninstall(*, home: Path | None = None,
     return {"unit": str(unit)}
 
 
+def _no_systemd() -> HilError:
+    return HilError(NOT_SUPPORTED, "the hub service needs systemd, and this host has none",
+                    hint="no service is needed: the first command that talks to the board starts "
+                         "the hub, or run `crosspad-hil midi hub run`")
+
+
 def _systemctl_user(args: list[str]) -> None:
-    subprocess.run(["systemctl", "--user", *args], check=True)
+    try:
+        subprocess.run(["systemctl", "--user", *args], check=True)
+    except FileNotFoundError as exc:
+        raise _no_systemd() from exc
 
 
 def status() -> dict:
-    active = subprocess.run(["systemctl", "--user", "is-active", UNIT_NAME],
-                            capture_output=True, text=True, check=False).stdout.strip()
+    try:
+        active = subprocess.run(["systemctl", "--user", "is-active", UNIT_NAME],
+                                capture_output=True, text=True, check=False).stdout.strip()
+    except FileNotFoundError:      # Windows, macOS: a hub can run, a service cannot
+        active = "none"
     ports = RtmidiPorts()
     hub_in = any(HUB_NAME in n for n in ports.list_outputs())   # our readable side
     hub_out = any(HUB_NAME in n for n in ports.list_inputs())   # our writable side

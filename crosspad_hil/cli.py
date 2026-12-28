@@ -1383,9 +1383,10 @@ def cmd_bench(deps: CliDeps, ns: argparse.Namespace) -> CmdResult:
 
 
 def cmd_serve(deps: CliDeps, ns: argparse.Namespace) -> CmdResult:
-    from .serve import Daemon
+    from .serve import Daemon, claim_stdin
 
-    Daemon(deps.inp(), deps.out(), backends=deps.backends, serial_factory=deps.serial_factory).run()
+    Daemon(deps.stdin or claim_stdin(), deps.out(), backends=deps.backends,
+           serial_factory=deps.serial_factory).run()
     return CmdResult({"ok": True}, "", 0)
 
 

@@ -424,6 +424,8 @@ def _pyserial_list() -> list[SerialPortInfo]:
 # switch had worked, the waiter was blind. Every scenario that enters the audio
 # profile failed that way, which is what made the profile look broken.
 #
+# On Windows only PortAudio does it; the MIDI list there is always current.
+#
 # Linux does not need this (ALSA is read from /proc and the text listings are
 # re-run anyway), so the cost is paid only where the problem is.
 _PROBE_TIMEOUT_S = 10.0
@@ -448,7 +450,9 @@ def _probe_json(code: str):
     """Run a snippet in a fresh interpreter and parse its JSON, or None."""
     try:
         p = subprocess.run([sys.executable, "-c", code], capture_output=True,
-                           text=True, timeout=_PROBE_TIMEOUT_S, check=False)
+                           text=True, timeout=_PROBE_TIMEOUT_S, check=False,
+                           stdin=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:  # noqa: BLE001 - a probe must never stop discovery
         return None
     if p.returncode != 0:
@@ -530,7 +534,7 @@ def _sounddevice_list() -> list[AudioCardInfo]:
     except Exception:  # noqa: BLE001 - a missing PortAudio raises OSError, not ImportError
         return audio_cards_from_arecord(arecord_text)
     infos: list = []
-    if sys.platform == "darwin":
+    if sys.platform in ("darwin", "win32"):
         got = _probe_json(_AUDIO_PROBE)
         # A child that could not answer is not proof of no cards; fall through.
         infos = [{"name": d.get("name", ""), "max_input_channels": d.get("in", 0)}
