@@ -218,7 +218,7 @@ class _Run:
         """Power clicks back to the home map."""
         for _ in range(8):
             sc = self.ui.screen()
-            if sc.running == "-" and sc.find("Kits") and sc.find("Sampler"):
+            if sc.home_play_label():
                 return
             self.power()
         raise _Stop("power clicks did not bring the home map back: "
