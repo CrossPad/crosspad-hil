@@ -84,6 +84,7 @@ verbs:
   OTA_PREFS:       {args: [], reply: "OTA_PREFS:", end: null, profile: default}   # read-only: "OTA_PREFS: auto_accept=0|1" -- 1 = an OTA over CDC is accepted without the on-screen Allow (set from the Firmware app)
   LVGL_PROF:       {args: ["mode:int"], reply: multi, prefix: "LVGLPROF:", end: "LVGLPROF: end", profile: default}   # 1 arms the LVGL built-in profiler (64 kB trace) now, 2 arms it for the next frame that redraws > 20 kpx (one frame fits, a step does not), 0 stops it and dumps systrace rows; needs a build with LV_USE_PROFILER
   LVGL_INV:        {args: [], reply: multi, prefix: "LVGLINV:", end: "LVGLINV: end", profile: default}   # every invalidated rectangle since the last read (x1 y1 x2 y2, oldest first, last 256), read-and-clear
+  LVGL_SLOW:       {args: [], reply: multi, prefix: "LVGLSLOW:", end: "LVGLSLOW: end", profile: default}   # one row per frame over 80 ms since the last read (last 24): at_ms us cpu_us layout_us px areas full; cpu_us far below us = LVGL was preempted, full=1 = more than 32 changed areas, the whole screen redrawn; trailer dropped= now_ms=; read-and-clear
   LVGL_STATS:      {args: [], reply: "LVGLSTATS:", end: null, profile: default}   # refresh/render/flush-wait max+avg since the last read; read-and-clear
   TASKS:           {args: [], reply: "OK", end: null, profile: default}   # FreeRTOS run-time stats print to the console, not CDC; read twice and diff
 
