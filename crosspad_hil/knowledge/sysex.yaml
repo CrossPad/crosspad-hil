@@ -97,7 +97,8 @@ daw:
 # DAW-side tool reaches the board from the audio profile, which has no CDC.
 #   host->dev  F0 7D 1F 01 <ASCII verb line> F7            (<= max_request bytes)
 #   dev->host  F0 7D 1F 02 <text> F7 ... F0 7D 1F 03 <text> F7   (03 = last chunk)
-# The allowlist is the BLE companion's (platform-idf hil_control_companion_handle);
+# The allowlist is the companion's (platform-idf hil_control_companion_handle; up
+# to v1.2.3 a BLE control service used it too, later firmware has BLE MIDI only);
 # anything else answers "ERR unsupported_companion_command", a second request
 # while one is in flight "ERR busy". USB_GUARD is readable here, never settable.
 companion:
