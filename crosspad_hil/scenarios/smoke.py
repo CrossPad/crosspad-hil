@@ -8,7 +8,8 @@ the bridge turns it into EN/IO0), captures the boot log and asserts:
   * no Guru Meditation / abort / assert / boot loop (`fatal_patterns`),
   * every function the firmware replaces at link time was called (CDC
     `WRAP_STATS` after the boot; the card's write wrap after one directory
-    made and removed on the card; see WRAPS_NOT_CHECKED below),
+    made and removed on the card, its file wraps after one file; see
+    WRAPS_NOT_CHECKED below),
   * the full kit has the internal RAM its WiFi radio needs to start (CDC
     `WIFI_STATUS` and `MEM`; see WIFI_START_BYTES below).
 
@@ -16,6 +17,7 @@ Exit code 0 = PASS, 1 = FAIL, 2 = no boot banner at all / flash failed.
 """
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,13 +55,18 @@ POST_FLASH_S: float = 3.0
 WRAPS_NOT_CHECKED: dict[str, str] = {}
 # The card's wraps run only with a card in: without the boot's mount line they
 # are reported, not asserted.
-SD_WRAPS: tuple[str, ...] = ("sdmmc_card_init", "sdmmc_read_sectors", "sdmmc_write_sectors")
+SD_WRAPS: tuple[str, ...] = ("sdmmc_card_init", "sdmmc_read_sectors", "sdmmc_write_sectors",
+                             "f_open", "f_close", "f_rename", "f_unlink")
+# FAT's own calls. A kit of one app may boot without opening a file.
+FILE_WRAPS: tuple[str, ...] = ("f_open", "f_close", "f_rename", "f_unlink")
 SD_MOUNT_MARKER = "SD Card mounted successfully"
 NO_CARD = "no card mounted in this boot"
 # A boot only reads the card (measured: sdmmc_write_sectors=0 after it), so
 # smoke makes one directory there and removes it: six sector writes and four.
 WRITE_WRAP = "sdmmc_write_sectors"
 WRITE_PROBE_DIR = "/sdcard/.hil_wrap_probe"
+FILE_PROBE = "/sdcard/.hil_wrap_file"
+FILE_PROBE_LINE = "x"
 # The echo of a verb the firmware does not have, on releases up to v1.1.1: sent
 # without a line end, so it arrives glued to the front of the next reply.
 ECHO_PROBE_VERB = "CDC_STATS"
@@ -149,6 +156,23 @@ def write_probe(link: Any) -> str | None:
     return "; ".join(errors) if len(errors) == 2 else None
 
 
+def file_probe(link: Any) -> str | None:
+    """Make the card open, close, rename and delete a file. None when it did."""
+    # The payload is a line, so the link that sends lines can send it.
+    crc = zlib.crc32(f"{FILE_PROBE_LINE}\n".encode())
+    size = len(FILE_PROBE_LINE) + 1
+    try:
+        for cmd, want in ((f"FS_PUT {size} {crc:08x} {FILE_PROBE}", "FS_READY"),
+                          (FILE_PROBE_LINE, "FS_OK")):
+            reply = link.transact(cmd, expect=want, timeout_s=5.0)
+            if not reply.line.startswith(want):
+                return str(reply.line)
+        verbs.fs_delete(link, FILE_PROBE)
+    except HilError as e:
+        return e.message
+    return None
+
+
 def evaluate_wraps(calls: dict[str, int] | None,
                    not_checked: dict[str, str] | None = None) -> dict[str, Any]:
     """What WRAP_STATS said: the wraps never called, and the ones not asserted."""
@@ -187,6 +211,13 @@ def check_wraps(ctx: Context, card_mounted: bool) -> dict[str, Any]:
                     calls = read_wraps(link) or calls
                 else:
                     skip[WRITE_WRAP] = f"the card write that runs it failed: {failed}"
+            if card_mounted and any(calls.get(name) == 0 for name in FILE_WRAPS):
+                failed = file_probe(link)
+                if failed is None:
+                    calls = read_wraps(link) or calls
+                else:
+                    skip.update({name: f"the file that runs it failed: {failed}"
+                                 for name in FILE_WRAPS if calls.get(name) == 0})
             return evaluate_wraps(calls, skip)
         finally:
             link.close()

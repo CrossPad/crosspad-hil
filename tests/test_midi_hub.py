@@ -936,3 +936,31 @@ def test_a_client_deadline_inside_the_version_wait_is_a_timeout(tmp_path):
     with pytest.raises(HilError) as e:
         hub.companion("KIT_STATUS", 0.05)
     assert e.value.code == TIMEOUT and "version check" in e.value.message
+
+
+def _no_systemctl(*_a, **_k):
+    raise FileNotFoundError("systemctl")
+
+
+def test_status_without_systemd_still_reports_the_hub(monkeypatch) -> None:
+    monkeypatch.setattr(mh.subprocess, "run", _no_systemctl)
+    monkeypatch.setattr(mh, "RtmidiPorts", FakePorts)
+    monkeypatch.setattr(mh, "control_status", lambda: None)
+    assert mh.status() == {"service": "none", "hub_readable": False, "hub_writable": False,
+                           "board_ports": [], "control": None}
+
+
+def test_install_without_systemd_says_so_and_writes_nothing(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(mh.shutil, "which", lambda _name: None)
+    exe = str(tmp_path / "crosspad-hil")
+    with pytest.raises(mh.HilError) as e:
+        mh.install(exe, home=tmp_path)
+    assert e.value.code == mh.NOT_SUPPORTED
+    assert not mh.unit_path(tmp_path).exists()
+
+
+def test_uninstall_without_systemd_says_so(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(mh.subprocess, "run", _no_systemctl)
+    with pytest.raises(mh.HilError) as e:
+        mh.uninstall(home=tmp_path)
+    assert e.value.code == mh.NOT_SUPPORTED
