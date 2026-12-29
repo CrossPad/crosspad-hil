@@ -322,3 +322,44 @@ def test_a_per_user_bench_has_no_other_table(tmp_path, monkeypatch):
     status = b.status()
     assert status["shared"] is False and "other_table" not in status
     assert "this user's own" in bench.render_markdown(status)
+
+
+def test_a_forced_claim_over_the_other_table_is_good_for_the_ops_after_it(shared, tmp_path,
+                                                                          monkeypatch):
+    """The board is the forcer's from there on, as after a forced claim over a
+    lease of the same table -- until that other session claims it anew."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    old = _old_session_claims()
+    b = bench.Bench()
+    assert b.claim("dev_1", "nightly", force=True)["granted"]
+    assert b.check("dev_1", "nightly", "cdc")["allowed"]
+    assert b.claim("dev_1", "nightly", "still mine")["granted"]
+    old.renew("dev_1", "vscode-guireg")
+    assert b.check_all("nightly", "flash.stm")["allowed"]
+    with pytest.raises(HilError):
+        b.check("dev_1", "codex", "cdc")   # nobody else got anything by it
+    old.release("dev_1", "vscode-guireg")
+    old.claim("dev_1", "vscode-guireg", "a new test")
+    with pytest.raises(HilError) as e:
+        b.check("dev_1", "nightly", "cdc")
+    assert e.value.code == "BENCH_BUSY"
+
+
+def test_a_forced_op_alone_opens_nothing_after_it(shared, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _old_session_claims()
+    b = bench.Bench()
+    assert b.check("dev_1", "nightly", "ota", force=True)["allowed"]
+    with pytest.raises(HilError):
+        b.check("dev_1", "nightly", "cdc")
+
+
+def test_renewing_a_lease_left_in_the_other_table_is_an_answer(shared, tmp_path, monkeypatch):
+    """A daemon restarted onto the shared table finds its lease in the old one."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _old_session_claims()
+    b = bench.Bench()
+    with pytest.raises(HilError) as e:
+        b.renew("dev_1", "vscode-guireg")
+    assert "claim" in e.value.hint
+    assert b.claim("dev_1", "vscode-guireg")["granted"]

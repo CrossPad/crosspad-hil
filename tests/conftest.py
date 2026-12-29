@@ -26,6 +26,8 @@ def _no_machine_shared_dir(tmp_path_factory, monkeypatch):
     monkeypatch.delenv(locks.SHARED_ENV, raising=False)
     monkeypatch.setattr(locks, "DEFAULT_SHARED_DIR",
                         tmp_path_factory.mktemp("no-shared") / "absent")
+    # A shared bench also reads the user's own table (Bench.other_path).
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
 
 
 @pytest.fixture(autouse=True)

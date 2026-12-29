@@ -277,15 +277,26 @@ class Bench:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return {}
 
-    def _other_guard(self, device: str, holder: str | None, op: str, *, force: bool) -> dict | None:
+    @staticmethod
+    def _other_id(lease: dict) -> list:
+        """Names one claim in the other table: renewing keeps it, claiming anew does not."""
+        return [lease.get("holder"), lease.get("since")]
+
+    def _other_guard(self, device: str, holder: str | None, op: str, *, force: bool,
+                     ours: dict | None) -> dict | None:
         """Refuse ``op`` while another holder's lease on ``device`` is alive in
         the other table. Returns that lease when the op goes ahead over it
-        (``force``, or warn mode), None when there is none."""
+        (``force``, or warn mode), None when there is none -- or when ``ours``,
+        the lease in this table, is the caller's and was claimed over that very
+        one with ``force``."""
         if self.mode == "off":
             return None
         now = self._clock()
         lease = self._other_leases(now).get(device)
         if lease is None or (holder is not None and lease.get("holder") == holder):
+            return None
+        if (ours is not None and holder is not None and ours["holder"] == holder
+                and ours.get("claimed_over") == self._other_id(lease)):
             return None
         msg = (self._busy_message(device, lease, now)
                + f", in this user's own lease table {self.other_path} (this bench's table is "
@@ -421,9 +432,10 @@ class Bench:
         holder = _text(holder, "holder")
         purpose = _text(purpose, "purpose", required=False)
         ttl = _ttl(ttl_s)
-        over_other = self._other_guard(device, holder, "bench.claim", force=force)
         with self._txn() as (data, now, dirty):
             dev = self._dev(data, device)
+            over_other = self._other_guard(device, holder, "bench.claim", force=force,
+                                           ours=dev["lease"])
             dirty[0] = True
             if over_other is not None and force:
                 self._history(dev, {"kind": "force", "holder": holder,
@@ -465,6 +477,8 @@ class Bench:
                 entry["ttl_s"] = ttl
                 entry["seen"] = now
                 entry["expires"] = now + QUEUE_TTL_S
+            if granted and over_other is not None and force:
+                lease["claimed_over"] = self._other_id(over_other)
             view = self._device_view(device, dev, now, history=0)
         out: dict[str, Any] = {"granted": granted, "holder": holder, **view}
         if granted:
@@ -490,6 +504,10 @@ class Bench:
         with self._txn() as (data, now, dirty):
             dev = self._dev(data, device)
             lease = dev["lease"]
+            if lease is None and self._reserved_for(dev, now) is None:
+                raise HilError(BAD_ARGS, f"{holder} holds no lease on {device}",
+                               hint="claim it again: it expired, was released, or is in another "
+                                    "table (bench.status names the one read)", device=device)
             if lease is None or lease["holder"] != holder:
                 self._refuse(device, dev, holder, now, op="bench.renew")
             self._touch(lease, now, _ttl(ttl_s) if ttl_s is not None else float(lease["ttl_s"]))
@@ -548,9 +566,10 @@ class Bench:
         holder = (holder or "").strip() or None
         if self.mode == "off":
             return {"allowed": True, "device": device, "mode": "off"}
-        over_other = self._other_guard(device, holder, op, force=force)
         with self._txn() as (data, now, dirty):
             dev = data["devices"].get(device)
+            over_other = self._other_guard(device, holder, op, force=force,
+                                           ours=None if dev is None else dev.get("lease"))
             if over_other is not None and force:
                 dev = self._dev(data, device)
                 self._history(dev, {"kind": "force", "holder": holder or "?",
