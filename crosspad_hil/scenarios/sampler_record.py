@@ -126,6 +126,10 @@ class Params:
         default=0.9, metadata={"help": "onset ratio below which a step FAILs"})
     fail_rate: float = field(
         default=16.0, metadata={"help": "only steps at or below this rate must pass"})
+    min_hits: int = field(
+        default=10, metadata={"help": "a step with fewer hits than this is not judged on its "
+                                      "own: such steps are pooled, with all the others when "
+                                      "the pool is still this small"})
     keep_audio_mode: bool = field(
         default=False, metadata={"help": "stay in the USB audio profile when done"})
     exclusive_card: bool = field(
@@ -314,7 +318,8 @@ def build_schedule(rates: list[float], *, step_s: float, gap_s: float, pads: lis
             k += 1
             times.append(ti)
         steps.append({"rate": float(rate), "start": start, "end": start + n / rate,
-                      "n": n, "times": times, "indices": list(range(first, first + n))})
+                      "n": n, "times": times, "indices": list(range(first, first + n)),
+                      "pads": [hit["pad"] for hit in pattern[first:]]})
         t = start + n / rate + gap_s
     return pattern, steps, t
 
@@ -547,23 +552,45 @@ class SamplerRecordScenario:
         onset = analyze_wav(wav, schedule, **onset_windows([s["rate"] for s in steps]))
         data["onset"] = onset
         missed = set(int(i) for i in onset.get("missed", []))
-        total_audible = 0
+        judged: list[tuple[dict, dict]] = []
+        for record, step in zip(data["steps"], steps, strict=True):
+            record["audible"] = sum(1 for i in step["indices"] if i not in missed)
+            record["ratio"] = round(record["audible"] / step["n"], 3) if step["n"] else 0.0
+            if step["rate"] <= p.fail_rate:
+                judged.append((record, step))
+        total_audible = sum(r["audible"] for r in data["steps"])
+
+        # Six hits at 0.9 would allow the detector no miss at all.
+        failed = [s["rate"] for r, s in judged
+                  if s["n"] >= p.min_hits and r["ratio"] < p.min_audible]
+        pool = [(r, s) for r, s in judged if s["n"] < p.min_hits]
+        if pool:
+            if sum(s["n"] for _, s in pool) < p.min_hits:
+                pool = judged
+            got = sum(r["audible"] for r, _ in pool)
+            if got / sum(s["n"] for _, s in pool) < p.min_audible:
+                failed += [s["rate"] for r, s in pool if r["audible"] < s["n"]]
+        data["failed_rates"] = sorted(set(failed))
+
+        # A pad that never sounds is a fault however few of the hits were its.
+        heard: dict[int, list[bool]] = {}
+        for _, step in judged:
+            for i, pad in zip(step["indices"], step["pads"], strict=True):
+                heard.setdefault(pad, []).append(i not in missed)
+        silent = sorted(pad for pad, h in heard.items() if len(h) > 1 and not any(h))
+
         ctx.log("   rate   injected  audible   ratio")
         for record, step in zip(data["steps"], steps, strict=True):
-            got = sum(1 for i in step["indices"] if i not in missed)
-            total_audible += got
-            record["audible"] = got
-            record["ratio"] = round(got / step["n"], 3) if step["n"] else 0.0
-            flag = ""
-            if step["rate"] <= p.fail_rate and record["ratio"] < p.min_audible:
-                flag = "  <-- FAIL"
-                data["failed_rates"].append(step["rate"])
-            ctx.log(f"  {step['rate']:5g}/s  {step['n']:8d}  {got:7d}  "
+            flag = "  <-- FAIL" if step["rate"] in data["failed_rates"] else ""
+            ctx.log(f"  {step['rate']:5g}/s  {step['n']:8d}  {record['audible']:7d}  "
                     f"{record['ratio']:6.2f}{flag}")
         data["audible"] = total_audible
         if total_audible == 0:
             data["failures"].append(
                 "nothing audible at all — wrong capture route, or no kit loaded")
+        elif silent:
+            data["failures"].append(
+                "pad(s) never audible: " + ", ".join(str(pad) for pad in silent))
 
     def _read_counters(self, ctx: Context, data: dict[str, Any]) -> None:
         """What the device made of the hits, read once CDC is back.
