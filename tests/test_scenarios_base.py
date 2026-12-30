@@ -265,6 +265,18 @@ def test_context_open_cdc_in_audio_mode() -> None:
     assert ei.value.code == NO_CDC_IN_AUDIO_MODE
 
 
+def test_context_keeps_the_device_of_a_board_that_is_restarting(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = Context(device=make_device(), workdir=Path("."),
+                  cancelled=threading.Event(), log=lambda s: None)
+    monkeypatch.setattr("crosspad_hil.devices.discover", lambda: [make_device(with_cdc=False)])
+    assert ctx._resolve_cdc_port() is None
+    assert ctx.device.ports.cdc is not None   # the next open looks again
+    monkeypatch.setattr("crosspad_hil.devices.discover",
+                        lambda: [make_device(UsbMode.AUDIO, with_cdc=False)])
+    assert ctx._resolve_cdc_port() is None
+    assert ctx.device.usb_mode == UsbMode.AUDIO
+
+
 def test_context_open_cdc_without_port() -> None:
     ctx = Context(device=make_device(with_cdc=False), workdir=Path("."),
                   cancelled=threading.Event(), log=lambda s: None)
