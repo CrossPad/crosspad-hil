@@ -622,3 +622,14 @@ def test_an_unknown_esp32_in_rom_does_not_take_the_bridge_of_a_crosspad_in_its_a
     assert d.usb_mode is UsbMode.AUDIO
     assert d.ports.bootloader is None
     assert d.ports.esp_midi is not None and d.ports.uac2 is not None and d.ports.console is not None
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_audio_cards_come_from_a_fresh_process(monkeypatch, platform):
+    """PortAudio in this process still lists what was there when it started."""
+    stale = type("sd", (), {"query_devices": staticmethod(lambda: [])})
+    monkeypatch.setitem(sys.modules, "sounddevice", stale)
+    monkeypatch.setattr(devices.sys, "platform", platform)
+    monkeypatch.setattr(devices, "_probe_json",
+                        lambda code: [{"name": "Microphone (2- Crosspad Audio)", "in": 2}])
+    assert [c.name for c in devices._sounddevice_list()] == ["Microphone (2- Crosspad Audio)"]

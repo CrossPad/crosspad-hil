@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -167,6 +169,18 @@ def test_autostart_runs_the_hub_from_the_private_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(hub_link.subprocess, "Popen", lambda argv, **kw: seen.update(kw))
     hub_link._spawn_hub()
     assert seen["cwd"] == str(hub_ipc.endpoint_file().parent)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console flags")
+def test_autostart_opens_no_console_window(tmp_path, monkeypatch):
+    # DETACHED_PROCESS leaves a venv's launcher without a console, and the
+    # interpreter it starts then gets a visible one.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    seen: dict = {}
+    monkeypatch.setattr(hub_link.subprocess, "Popen", lambda argv, **kw: seen.update(kw))
+    hub_link._spawn_hub()
+    assert seen["creationflags"] & subprocess.CREATE_NO_WINDOW
+    assert not seen["creationflags"] & subprocess.DETACHED_PROCESS
 
 
 @pytest.mark.uses_hub

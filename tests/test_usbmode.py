@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import subprocess
 import threading
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -191,3 +193,15 @@ def test_set_mode_default_takes_no_hold(_no_real_audio_hold) -> None:
     set_mode(dev_audio(), UsbMode.DEFAULT, discover_fn=FakeDiscover([[dev_default()]]),
              midi_factory=midi_factory_for(bus), sleep=lambda s: None)
     assert _no_real_audio_hold == []
+
+
+def test_the_isolated_sender_never_shares_our_stdin(monkeypatch):
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(usbmode.subprocess, "run", run)
+    usbmode._send_request_isolated(SimpleNamespace(id="dev_1"), UsbMode.DEFAULT)
+    assert seen["stdin"] is subprocess.DEVNULL
