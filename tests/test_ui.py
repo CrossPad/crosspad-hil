@@ -69,6 +69,15 @@ def test_a_covered_control_is_not_a_control():
     assert SCREEN.find("Kits", interactive=False).i == 9
 
 
+@pytest.mark.parametrize("label", ["Perform", "Sampler"])
+def test_the_home_map_is_known_by_either_name_of_the_sampler(label):
+    cells = (node(0, -1, "button", 4, 200, 70, 40, label, interactive=True),
+             node(1, -1, "button", 4, 90, 70, 40, "Kits", interactive=True))
+    assert Screen(running="-", nodes=cells).home_play_label() == label
+    assert Screen(running="Settings", nodes=cells).home_play_label() is None
+    assert Screen(running="-", nodes=cells[:1]).home_play_label() is None
+
+
 def test_at_picks_the_smallest_reachable_control():
     assert SCREEN.at(20, 60).i == 1
 
