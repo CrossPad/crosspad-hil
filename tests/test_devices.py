@@ -639,3 +639,42 @@ def test_probe_does_not_import_from_the_working_directory(tmp_path, monkeypatch)
     (tmp_path / "json.py").write_text("raise SystemExit('shadowed')\n")
     monkeypatch.chdir(tmp_path)
     assert devices._probe_json("import json\nprint(json.dumps(1))") == 1
+
+
+# ---------------------------------------------------------------- two boards, ambiguous
+
+
+def test_a_lone_esp_and_stm_on_different_buses_are_one_board() -> None:
+    # one board, its two cables in ports of two controllers
+    devs = discover(backends(serial=[esp_cdc(location="5-1.2.3:1.0"),
+                                     stm_vcp(location="7-2:1.0")]))
+    assert len(devs) == 1 and devs[0].ports.console is not None and devs[0].note is None
+
+
+def test_an_stm_console_two_esp_ports_could_own_is_not_given_to_either() -> None:
+    # two boards on the computer's own ports: only the bus is shared
+    devs = discover(backends(serial=[esp_cdc("/dev/ttyACM0", "AAAA", "1-2:1.0"),
+                                     esp_cdc("/dev/ttyACM2", "BBBB", "1-4:1.0"),
+                                     stm_vcp("/dev/ttyACM1", "STMA", "1-3:1.0")]))
+    assert [d.ports.console for d in devs if d.has_esp_side()] == [None, None]
+    assert all("/dev/ttyACM1" in d.note for d in devs)
+    with pytest.raises(HilError) as e:
+        select(devs)
+    assert e.value.code == AMBIGUOUS_DEVICE and "cannot tell" in e.value.hint
+
+
+def test_one_esp_port_two_stm_consoles_could_belong_to_is_not_paired() -> None:
+    devs = discover(backends(serial=[esp_cdc(location="1-2:1.0"),
+                                     stm_vcp("/dev/ttyACM1", "STMA", "1-3:1.0"),
+                                     stm_vcp("/dev/ttyACM3", "STMB", "1-4:1.0")]))
+    assert select(devs).ports.console is None
+    assert "/dev/ttyACM1" in select(devs).note and "/dev/ttyACM3" in select(devs).note
+
+
+def test_the_board_behind_its_own_hub_pairs_and_the_rest_stays_apart() -> None:
+    devs = discover(backends(serial=[esp_cdc("/dev/ttyACM0", "AAAA", "1-3.1:1.0"),
+                                     stm_vcp("/dev/ttyACM1", "STMA", "1-3.2:1.0"),
+                                     esp_cdc("/dev/ttyACM2", "BBBB", "1-4:1.0")]))
+    by_serial = {d.serial: d for d in devs}
+    assert by_serial["AAAA"].ports.console.path == "/dev/ttyACM1"
+    assert by_serial["BBBB"].ports.console is None

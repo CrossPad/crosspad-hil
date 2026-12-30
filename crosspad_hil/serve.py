@@ -654,7 +654,7 @@ class Daemon:
     def _console_port(self, dev: Device) -> str:
         if dev.ports.console is None:
             raise HilError(NO_DEVICE, f"{dev.id} has no STM32 bridge VCP (0x0483:0x5740)",
-                           hint="the console comes off the STM bridge, not the ESP CDC",
+                           hint=dev.note or "the console comes off the STM bridge, not the ESP CDC",
                            device=dev.id)
         return dev.ports.console.path
 

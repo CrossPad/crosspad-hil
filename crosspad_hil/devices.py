@@ -119,6 +119,10 @@ class Device:
     board_rev: str | None = None
     pcb: int | None = None
     fw_rev: str | None = None
+    # Why a console or an ESP side was left unpaired, when that was a choice.
+    note: str | None = None
+    # More than one board with an ESP side is attached: a request must name this one.
+    shared_host: bool = False
 
     def to_dict(self) -> dict:
         ports = {
@@ -133,6 +137,7 @@ class Device:
             "board_rev": self.board_rev,
             "pcb": self.pcb,
             "fw_rev": self.fw_rev,
+            "note": self.note,
             "ports": ports,
         }
 
@@ -629,36 +634,69 @@ class _Group:
     stm_midi: MidiPortInfo | None = None
     uac2: AudioCardInfo | None = None
     fallback_key: str = field(default="")
+    note: str | None = None
+
+
+def _shared_depth(a: str | None, b: str | None) -> int:
+    """How deep in the USB tree the hub both ports hang under sits.
+
+    0: different buses, 1: only the same bus (two ports of the computer), 2+: a hub.
+    """
+    ka, kb = location_key(a), location_key(b)
+    if not ka or not kb:
+        return 0
+    # "1-3.2" -> bus 1, port 3, port 2; the last one is the port itself
+    pa = ka.replace("-", ".").split(".")[:-1]
+    pb = kb.replace("-", ".").split(".")[:-1]
+    n = 0
+    for x, y in zip(pa, pb, strict=False):
+        if x != y:
+            break
+        n += 1
+    return n
 
 
 def _pair(esp_ports: list[SerialPortInfo], stm_ports: list[SerialPortInfo]) -> list[_Group]:
-    groups: list[_Group] = []
+    """ESP ports with the STM consoles of the same boards.
+
+    A lone pair is one board, wherever its two cables go. With more ports than
+    that, only two that share a hub no other candidate shares as closely are
+    paired; anything else stays apart and says so, as a wrong guess resets or
+    reads another board.
+    """
     if len(esp_ports) == 1 and len(stm_ports) == 1:
         return [_Group(esp=esp_ports[0], stm=stm_ports[0])]
-    scored: list[tuple[int, int, int]] = []
-    for ei, e in enumerate(esp_ports):
-        for si, s in enumerate(stm_ports):
-            ek, sk = location_key(e.location), location_key(s.location)
-            if not ek or not sk:
+    groups: list[_Group] = []
+    free_e = list(range(len(esp_ports)))
+    free_s = list(range(len(stm_ports)))
+
+    def depth(ei: int, si: int) -> int:
+        return _shared_depth(esp_ports[ei].location, stm_ports[si].location)
+
+    def only_best(candidates: list[int], score: Callable[[int], int]) -> int | None:
+        best = max((score(c) for c in candidates), default=0)
+        top = [c for c in candidates if score(c) == best]
+        return top[0] if best >= 2 and len(top) == 1 else None
+
+    paired = True
+    while paired:
+        paired = False
+        for ei in list(free_e):
+            si = only_best(free_s, lambda s, ei=ei: depth(ei, s))
+            if si is None or only_best(free_e, lambda e, si=si: depth(e, si)) != ei:
                 continue
-            n = common_prefix_len(ek, sk)
-            if n > 0:
-                scored.append((n, ei, si))
-    scored.sort(key=lambda t: (-t[0], t[1], t[2]))
-    used_e: set[int] = set()
-    used_s: set[int] = set()
-    for _n, ei, si in scored:
-        if ei in used_e or si in used_s:
-            continue
-        used_e.add(ei)
-        used_s.add(si)
-        groups.append(_Group(esp=esp_ports[ei], stm=stm_ports[si]))
-    for ei, e in enumerate(esp_ports):
-        if ei not in used_e:
-            groups.append(_Group(esp=e))
-    for si, s in enumerate(stm_ports):
-        if si not in used_s:
-            groups.append(_Group(stm=s))
+            free_e.remove(ei)
+            free_s.remove(si)
+            groups.append(_Group(esp=esp_ports[ei], stm=stm_ports[si]))
+            paired = True
+    note = None
+    if free_e and free_s:
+        esps = ", ".join(esp_ports[i].path for i in free_e)
+        stms = ", ".join(stm_ports[i].path for i in free_s)
+        note = (f"cannot tell which console ({stms}) belongs to which ESP port ({esps}): "
+                "not paired. Unplug the other board, or give each board its own USB hub")
+    groups += [_Group(esp=esp_ports[i], note=note) for i in free_e]
+    groups += [_Group(stm=stm_ports[i], note=note) for i in free_s]
     return groups
 
 
@@ -698,7 +736,8 @@ def discover(backends: Backends | None = None) -> list[Device]:
     def _known(p: SerialPortInfo) -> bool:
         return is_esp_cdc(p) or (p.serial or "").upper() in known
     groups = _pair([p for p in esp_serial if _known(p)], stm_serial)
-    spare = [g for g in groups if g.esp is None]
+    # A console left apart for being ambiguous is a known board's: not spare.
+    spare = [g for g in groups if g.esp is None and g.note is None]
     # A CrossPad in its audio profile has no serial port, only its MIDI port
     # and card: as many bridges as there are of those already have their ESP
     # (in enumeration order, as the ports are attached below) and are not
@@ -762,7 +801,11 @@ def discover(backends: Backends | None = None) -> list[Device]:
         fw_rev = fw_rev_from_bcd(g.esp.bcd) if g.esp is not None and is_esp_cdc(g.esp) else None
         devices.append(Device(id=device_id_for(id_serial, id_fallback), serial=serial,
                               usb_mode=_infer_mode(ports), ports=ports,
-                              board_rev=board_rev_from_pcb(pcb), pcb=pcb, fw_rev=fw_rev))
+                              board_rev=board_rev_from_pcb(pcb), pcb=pcb, fw_rev=fw_rev,
+                              note=g.note))
+    if sum(d.has_esp_side() for d in devices) > 1:
+        for d in devices:
+            d.shared_host = True
     devices.sort(key=lambda d: (0 if d.has_esp_side() else 1))
     return devices
 
@@ -791,7 +834,8 @@ def select(devices: list[Device], device: str | None = None) -> Device:
             AMBIGUOUS_DEVICE,
             f"{len(with_esp)} CrossPads connected; pick one",
             hint="pass device=<id> (or a port path): "
-            + ", ".join(f"{d.id} [{d.usb_mode.value}]" for d in with_esp),
+            + ", ".join(f"{d.id} [{d.usb_mode.value}]" for d in with_esp)
+            + "".join(f"; {n}" for n in sorted({d.note for d in devices if d.note})),
             candidates=[d.to_dict() for d in with_esp],
         )
     for d in devices:

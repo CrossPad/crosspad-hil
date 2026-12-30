@@ -162,7 +162,8 @@ def _console(deps: CliDeps, dev: Device, *, reset: bool = False,
              log_path: Path | None = None) -> Iterator[Console]:
     if dev.ports.console is None:
         raise HilError(NO_DEVICE, f"{dev.id} has no STM32 bridge VCP (0x0483:0x5740)",
-                       hint="the console comes off the STM bridge, not the ESP CDC", device=dev.id)
+                       hint=dev.note or "the console comes off the STM bridge, not the ESP CDC",
+                       device=dev.id)
     con = Console(dev.ports.console.path, log_path=log_path, serial_factory=deps.serial_factory)
     con.open(reset=reset)
     try:
