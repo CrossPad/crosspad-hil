@@ -11,12 +11,17 @@ the bridge turns it into EN/IO0), captures the boot log and asserts:
     made and removed on the card, its file wraps after one file; see
     WRAPS_NOT_CHECKED below),
   * the full kit has the internal RAM its WiFi radio needs to start (CDC
-    `WIFI_STATUS` and `MEM`; see WIFI_START_BYTES below).
+    `WIFI_STATUS` and `MEM`; see WIFI_START_BYTES below),
+  * the board did not crash after the boot the console captured (CDC
+    `RESET_LOG`): the verbs that fall into the restart go unanswered, and the
+    core dump says why.
 
 Exit code 0 = PASS, 1 = FAIL, 2 = no boot banner at all / flash failed.
 """
 from __future__ import annotations
 
+import re
+import time
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +32,7 @@ from crosspad_hil.console import BootResult
 from crosspad_hil.errors import (
     NO_CDC_IN_AUDIO_MODE,
     NOT_SUPPORTED,
+    PORT_BUSY,
     TIMEOUT,
     UNKNOWN_VERB,
     HilError,
@@ -79,6 +85,14 @@ WIFI_START_BYTES = 48128 + 6188 + 10680
 WIFI_MARGIN_BYTES = 8192
 # The kits that are one app hold their RAM themselves.
 WIFI_KIT = "full"
+
+# A panic writes its core dump and boots again: about 15 s without an answer.
+RESTART_S = 30.0
+RESTART_POLL_S = 1.0
+# The reset reasons of main/reset_log.cpp that are a crash. A dump the log met
+# for the first time (it was cleared) is booked on that boot, whatever its reason.
+CRASH_REASONS = ("PANIC", "INT_WDT", "TASK_WDT", "WDT", "CPU_LOCKUP")
+_BOOT_ROW_RE = re.compile(r"#(\d+) (\S+)")
 
 @dataclass
 class Params:
@@ -264,8 +278,11 @@ def evaluate_wifi_ram(status: dict[str, Any], mem: dict[str, Any]) -> dict[str, 
             "ok": not refused and room >= WIFI_MARGIN_BYTES}
 
 
-def check_wifi_ram(ctx: Context) -> dict[str, Any]:
-    """Read and judge the RAM left for WiFi; never raises, like check_wraps()."""
+def check_wifi_ram(ctx: Context, has_verbs: bool = False) -> dict[str, Any]:
+    """Read and judge the RAM left for WiFi; never raises, like check_wraps().
+
+    ``has_verbs``: this firmware is known to have FW_SLOTS and WIFI_STATUS (it
+    answered WRAP_STATS, which came later), so no answer is a failure."""
     try:
         link = ctx.open_cdc()
         try:
@@ -278,10 +295,64 @@ def check_wifi_ram(ctx: Context) -> dict[str, Any]:
     except HilError as e:
         if e.code == NO_CDC_IN_AUDIO_MODE:
             return {"skipped": "no CDC endpoint in the MIDI+UAC2 profile"}
-        if e.code in (UNKNOWN_VERB, NOT_SUPPORTED):
+        if e.code in (UNKNOWN_VERB, NOT_SUPPORTED) and not has_verbs:
             return {"skipped": "this firmware has no FW_SLOTS or WIFI_STATUS"}
         return {"error": f"{e.code}: {e.message}",
                 "exit_code": 2 if e.code in ENV_EXIT_CODES else 1}
+
+
+def read_crash(link: Any) -> dict[str, Any]:
+    """Whether the boot that is running now came up from a crash."""
+    reply = link.transact("RESET_LOG", "RSTLOG:")
+    row = next((m for m in map(_BOOT_ROW_RE.search, reply.more_lines) if m), None)
+    if row is None:
+        raise HilError(TIMEOUT, "RESET_LOG: no row for this boot", line=reply.line)
+    boot, reason = int(row.group(1)), row.group(2)
+    dump = int((reply.parsed or {}).get("coredump_seq") or 0)
+    out: dict[str, Any] = {"crashed": reason in CRASH_REASONS, "boot": boot,
+                           "coredump_boot": dump}
+    if out["crashed"]:
+        out["reason"] = reason
+        if dump == boot:
+            info = verbs.coredump_info(link)
+            out.update(line=info["line"], backtrace=info["backtrace"])
+    return out
+
+
+def check_crash(ctx: Context) -> dict[str, Any]:
+    """read_crash(), asked until the board answers: one that is restarting is
+    away for a while. Never raises, like check_wraps()."""
+    deadline = time.monotonic() + RESTART_S
+    while True:
+        try:
+            link = ctx.open_cdc()
+            try:
+                return read_crash(link)
+            finally:
+                link.close()
+        except HilError as e:
+            if e.code in (UNKNOWN_VERB, NOT_SUPPORTED):
+                return {"skipped": "this firmware has no RESET_LOG"}
+            if e.code == NO_CDC_IN_AUDIO_MODE:
+                return {"skipped": "no CDC endpoint in the MIDI+UAC2 profile"}
+            if e.code == PORT_BUSY or time.monotonic() >= deadline:
+                return {"error": f"{e.code}: {e.message}",
+                        "exit_code": 2 if e.code in ENV_EXIT_CODES else 1}
+        ctx.cancelled.wait(RESTART_POLL_S)
+        ctx.check_cancelled()
+
+
+def _crash_summary(crash: dict[str, Any] | None) -> list[str]:
+    if crash is None:
+        return []
+    if "error" in crash:
+        return [f"RESET_LOG FAILED: {crash['error']}"]
+    if "skipped" in crash:
+        return [f"note: a crash after the boot not checked: {crash['skipped']}"]
+    if not crash["crashed"]:
+        return []
+    said = crash.get("line") or f"reset reason {crash['reason']}, no core dump"
+    return [f"CRASHED AFTER THE BOOT: {said}", *filter(None, [crash.get("backtrace")])]
 
 
 def _wifi_ram_summary(ram: dict[str, Any] | None) -> list[str]:
@@ -313,6 +384,7 @@ def _summary(data: dict[str, Any]) -> str:
         lines.append(f"BOOT LOOP: device reset {data['bootloops']} extra time(s)")
     lines.extend(_wraps_summary(data.get("wraps")))
     lines.extend(_wifi_ram_summary(data.get("wifi_ram")))
+    lines.extend(_crash_summary(data.get("crash")))
     lines.append("HIL SMOKE: PASS" if data["pass"] else "HIL SMOKE: FAIL")
     return "\n".join(lines)
 
@@ -321,7 +393,8 @@ class SmokeScenario:
     name = "smoke"
     Params = Params
     description = ("reset, capture the boot log, check markers / E-lines / fatals / boot loops, "
-                   "then that every linker wrap was called and that WiFi has the RAM to start")
+                   "then that every linker wrap was called, that WiFi has the RAM to start and "
+                   "that the board did not crash meanwhile")
 
     def run(self, ctx: Context, params: Params, progress: Progress) -> Report:
         try:
@@ -408,11 +481,22 @@ class SmokeScenario:
                 ram = ({"skipped": "this firmware is too old to say"}
                        if wraps.get("supported") is False
                        else {"skipped": wraps["skipped"]} if "skipped" in wraps
-                       else check_wifi_ram(ctx))
+                       else check_wifi_ram(ctx, has_verbs="wraps" in data))
                 data["wifi_ram"] = ram
                 if "error" in ram or not ram.get("ok", True):
                     data["pass"] = False
                     exit_code = int(ram.get("exit_code", 1))
+            asked = data.get("wraps") or data.get("wifi_ram")
+            if asked and "skipped" not in asked and asked.get("supported") is not False:
+                # Last, and also when a check above failed: a crash is why.
+                crash = check_crash(ctx)
+                data["crash"] = crash
+                if crash.get("crashed"):
+                    data["pass"] = False
+                    exit_code = 1
+                elif "error" in crash and data["pass"]:
+                    data["pass"] = False
+                    exit_code = int(crash["exit_code"])
             progress(4, 4, "done")
             return Report(
                 passed=data["pass"],

@@ -81,6 +81,27 @@ HEALTHY_WRAPS = ("WRAP: dcd_event_handler=212 lv_malloc_core=48213 lv_realloc_co
 APPS = ("APP_LIST", "APPS: Sampler,Mixer running=-")
 # The same boot with a card in: the card's wraps are asserted only then.
 HEALTHY_BOOT_SD = [*HEALTHY_BOOT, "I (1800) SD: SD Card mounted successfully"]
+# The same board's reset log: no core dump, or an old boot's.
+RESETS = ("RESET_LOG", ["RSTLOG: n=2 coredump_seq=0",
+                        " #41 POWERON stm_last=0x01 stm_total=41 stm_wd=0 prev=3m app=Sampler",
+                        " #40 POWERON stm_last=0x01 stm_total=40 stm_wd=0 prev=1m app=Sampler"])
+FW_SLOTS = ("FW_SLOTS", ["FWSLOT: slot=A running=0 state=confirmed pkg=- ver=1.2.1 kit=full",
+                         "FWSLOT: slot=B running=1 state=confirmed pkg=- ver=1.2.2 kit=full",
+                         "FWSLOT: rollback=1"])
+WIFI = ("WIFI_STATUS",
+        "WIFI: state=off ssid=\"\" rssi=0 ip=0.0.0.0 leases=0 fail=none reason=0 enabled=1")
+MEM = ("MEM", "MEM: int_free=86247 int_largest=23540 int_min=46727 "
+              "psram_free=2711376 psram_largest=2555892")
+
+
+class Board(FakeSerial):
+    """A board that knows WRAP_STATS knows these too; what the script says about them counts."""
+
+    def __init__(self, script: Any, **kw: Any) -> None:
+        told = {cmd for cmd, _reply in script}
+        super().__init__([*script, *(v for v in (FW_SLOTS, WIFI, MEM, RESETS) if v[0] not in told)], **kw)
+
+
 MKDIR = ("FS_MKDIR /sdcard/.hil_wrap_probe", "OK")
 RMDIR = ("FS_DELETE /sdcard/.hil_wrap_probe", "OK")
 
@@ -88,7 +109,7 @@ RMDIR = ("FS_DELETE /sdcard/.hil_wrap_probe", "OK")
 def make_ctx(tmp_path: Path, lines: list[str],
              cdc: FakeSerial | None = None) -> tuple[base.Context, BootingSerial]:
     fake = BootingSerial(lines)
-    cdc_fake = cdc if cdc is not None else FakeSerial([APPS, ("WRAP_STATS", HEALTHY_WRAPS)],
+    cdc_fake = cdc if cdc is not None else Board([APPS, ("WRAP_STATS", HEALTHY_WRAPS)],
                                                       timeout=0.01)
     opened: list[str] = []
 
@@ -107,6 +128,7 @@ def make_ctx(tmp_path: Path, lines: list[str],
 @pytest.fixture(autouse=True)
 def fast_settle(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(smoke, "SETTLE_S", 0.2)
+    monkeypatch.setattr(smoke, "RESTART_S", 0.0)
 
 
 @pytest.fixture(autouse=True)
@@ -266,7 +288,7 @@ def test_healthy_boot_reports_every_wrap_called(tmp_path: Path) -> None:
     assert wraps["zero"] == []
     assert wraps["calls"]["sdmmc_read_sectors"] == 1630
     assert len(wraps["calls"]) == 7
-    assert ctx.opened_paths == [CONSOLE_PATH, CDC_PATH, CDC_PATH]  # type: ignore[attr-defined]
+    assert ctx.opened_paths == [CONSOLE_PATH, CDC_PATH, CDC_PATH, CDC_PATH]  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize("name", ["dcd_event_handler", "lv_malloc_core", "lv_realloc_core",
@@ -275,7 +297,7 @@ def test_healthy_boot_reports_every_wrap_called(tmp_path: Path) -> None:
 def test_a_wrap_never_called_fails(tmp_path: Path, name: str) -> None:
     if name in smoke.WRAPS_NOT_CHECKED:
         pytest.skip(f"{name} is not asserted: {smoke.WRAPS_NOT_CHECKED[name]}")
-    cdc = FakeSerial([APPS, MKDIR, RMDIR, ("WRAP_STATS", wraps_line(**{name: 0}))],
+    cdc = Board([APPS, MKDIR, RMDIR, ("WRAP_STATS", wraps_line(**{name: 0}))],
                      timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
@@ -294,7 +316,7 @@ SOME_FILES = " f_open=1 f_close=1 f_rename=1 f_unlink=1"
 
 def test_a_boot_that_opened_no_file_is_asked_to_make_one(tmp_path: Path) -> None:
     """A kit of one app boots without opening a file; its wraps are fine."""
-    cdc = FakeSerial([APPS, ("WRAP_STATS", wraps_line() + NO_FILES), PUT, ("x", "FS_OK 46ea081f"),
+    cdc = Board([APPS, ("WRAP_STATS", wraps_line() + NO_FILES), PUT, ("x", "FS_OK 46ea081f"),
                       RMFILE, ("WRAP_STATS", wraps_line() + SOME_FILES)], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
@@ -303,7 +325,7 @@ def test_a_boot_that_opened_no_file_is_asked_to_make_one(tmp_path: Path) -> None
 
 
 def test_a_file_wrap_the_probe_does_not_move_fails(tmp_path: Path) -> None:
-    cdc = FakeSerial([APPS, ("WRAP_STATS", wraps_line() + NO_FILES), PUT, ("x", "FS_OK 46ea081f"),
+    cdc = Board([APPS, ("WRAP_STATS", wraps_line() + NO_FILES), PUT, ("x", "FS_OK 46ea081f"),
                       RMFILE, ("WRAP_STATS", wraps_line() + " f_open=0 f_close=1")], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
@@ -313,7 +335,7 @@ def test_a_file_wrap_the_probe_does_not_move_fails(tmp_path: Path) -> None:
 
 def test_a_wrap_the_scenario_does_not_know_is_asserted_too(tmp_path: Path) -> None:
     line = wraps_line() + " ff_mutex_take=0"
-    cdc = FakeSerial([APPS, ("WRAP_STATS", line)], timeout=0.01)
+    cdc = Board([APPS, ("WRAP_STATS", line)], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is False
@@ -324,7 +346,7 @@ def test_a_wrap_named_as_not_checked_is_reported_not_asserted(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(smoke, "WRAPS_NOT_CHECKED",
                         {"sdmmc_write_sectors": "a boot only reads the card"})
-    cdc = FakeSerial([APPS, ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0))], timeout=0.01)
+    cdc = Board([APPS, ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0))], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is True
@@ -336,7 +358,7 @@ def test_a_wrap_named_as_not_checked_is_reported_not_asserted(
 
 
 def test_reply_with_no_counts_fails(tmp_path: Path) -> None:
-    cdc = FakeSerial([APPS, ("WRAP_STATS", "WRAP:")], timeout=0.01)
+    cdc = Board([APPS, ("WRAP_STATS", "WRAP:")], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is False
@@ -422,7 +444,7 @@ def test_audio_profile_has_no_cdc_and_says_so(tmp_path: Path) -> None:
 
 def test_without_a_card_the_card_wraps_are_reported_not_asserted(tmp_path: Path) -> None:
     line = wraps_line(sdmmc_card_init=1, sdmmc_read_sectors=0, sdmmc_write_sectors=0)
-    cdc = FakeSerial([APPS, ("WRAP_STATS", line)], timeout=0.01)
+    cdc = Board([APPS, ("WRAP_STATS", line)], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT, cdc)       # no mount line in this boot
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is True
@@ -434,7 +456,7 @@ def test_without_a_card_the_card_wraps_are_reported_not_asserted(tmp_path: Path)
 
 
 def test_without_a_card_the_other_wraps_are_still_asserted(tmp_path: Path) -> None:
-    cdc = FakeSerial([APPS, ("WRAP_STATS", wraps_line(lv_malloc_core=0))], timeout=0.01)
+    cdc = Board([APPS, ("WRAP_STATS", wraps_line(lv_malloc_core=0))], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is False
@@ -442,7 +464,7 @@ def test_without_a_card_the_other_wraps_are_still_asserted(tmp_path: Path) -> No
 
 
 def test_a_boot_that_wrote_nothing_gets_a_card_write_first(tmp_path: Path) -> None:
-    cdc = FakeSerial([APPS, MKDIR, RMDIR,
+    cdc = Board([APPS, MKDIR, RMDIR,
                       ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0)),
                       ("WRAP_STATS", wraps_line(sdmmc_write_sectors=10))], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
@@ -454,7 +476,7 @@ def test_a_boot_that_wrote_nothing_gets_a_card_write_first(tmp_path: Path) -> No
 
 
 def test_write_wrap_still_at_zero_after_a_card_write_fails(tmp_path: Path) -> None:
-    cdc = FakeSerial([APPS, MKDIR, RMDIR,
+    cdc = Board([APPS, MKDIR, RMDIR,
                       ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0))], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
@@ -464,7 +486,7 @@ def test_write_wrap_still_at_zero_after_a_card_write_fails(tmp_path: Path) -> No
 
 
 def test_a_directory_left_by_a_dead_run_is_still_a_write(tmp_path: Path) -> None:
-    cdc = FakeSerial([APPS, (MKDIR[0], "FS_ERR mkdir_17"), RMDIR,
+    cdc = Board([APPS, (MKDIR[0], "FS_ERR mkdir_17"), RMDIR,
                       ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0)),
                       ("WRAP_STATS", wraps_line(sdmmc_write_sectors=4))], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
@@ -474,7 +496,7 @@ def test_a_directory_left_by_a_dead_run_is_still_a_write(tmp_path: Path) -> None
 
 
 def test_card_that_refuses_the_write_leaves_the_write_wrap_unchecked(tmp_path: Path) -> None:
-    cdc = FakeSerial([APPS, (MKDIR[0], "FS_ERR mkdir_30"), (RMDIR[0], "FS_ERR stat_2"),
+    cdc = Board([APPS, (MKDIR[0], "FS_ERR mkdir_30"), (RMDIR[0], "FS_ERR stat_2"),
                       ("WRAP_STATS", wraps_line(sdmmc_write_sectors=0))], timeout=0.01)
     ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
@@ -487,7 +509,7 @@ def test_card_that_refuses_the_write_leaves_the_write_wrap_unchecked(tmp_path: P
 
 
 def wifi_cdc(status: str, int_free: int, kit: str = "full") -> FakeSerial:
-    return FakeSerial([
+    return Board([
         APPS, ("WRAP_STATS", HEALTHY_WRAPS),
         ("FW_SLOTS", ["FWSLOT: slot=A running=0 state=confirmed pkg=- ver=1.2.1 kit=full",
                       f"FWSLOT: slot=B running=1 state=confirmed pkg=- ver=1.2.2 kit={kit}",
@@ -531,3 +553,84 @@ def test_a_kit_of_one_app_is_not_asked_for_wifi_ram(tmp_path: Path) -> None:
     report = smoke.SCENARIO.run(ctx, smoke.Params(timeout=5), base.Progress())
     assert report.passed is True
     assert "not checked: the running firmware is the doom kit" in report.summary
+
+
+# ── a crash after the boot the console captured ──────────────────────────
+
+
+# CP0051, 2026-12-30: up, and ten seconds later down in LVGL's FPS counter.
+CRASHED = ("RESET_LOG", ["RSTLOG: n=255 coredump_seq=835",
+                         " #835 PANIC stm_last=0x01 stm_total=972 stm_wd=9 prev=0m app=Sampler COREDUMP",
+                         " #834 POWERON stm_last=0x01 stm_total=971 stm_wd=9 prev=0m app=Sampler"])
+DUMP = ("COREDUMP_INFO", ["COREDUMP: seq=835 task=taskLVGL pc=0x4218294b cause=6 vaddr=0x00000000 depth=5",
+                          " bt: 0x4218294b 0x42181ddc 0x42181ebc"])
+
+
+def run_with(tmp_path: Path, cdc: FakeSerial, **params: Any) -> base.Report:
+    ctx, _fake = make_ctx(tmp_path, HEALTHY_BOOT_SD, cdc)
+    return smoke.SCENARIO.run(ctx, smoke.Params(timeout=5, **params), base.Progress())
+
+
+def test_a_crash_after_the_boot_fails(tmp_path: Path) -> None:
+    report = run_with(tmp_path, Board([APPS, ("WRAP_STATS", HEALTHY_WRAPS), CRASHED, DUMP], timeout=0.01))
+    assert report.passed is False
+    assert report.exit_code == 1
+    assert "CRASHED AFTER THE BOOT: COREDUMP: seq=835 task=taskLVGL" in report.summary
+    assert "bt: 0x4218294b" in report.summary
+
+
+def test_a_crash_is_named_when_it_broke_another_check(tmp_path: Path) -> None:
+    # The verbs after the crash go unanswered; that is not an old firmware.
+    report = run_with(tmp_path, FakeSerial([APPS, ("WRAP_STATS", HEALTHY_WRAPS), CRASHED, DUMP],
+                                           timeout=0.01))
+    assert report.passed is False
+    assert "WIFI RAM FAILED" in report.summary
+    assert "CRASHED AFTER THE BOOT" in report.summary
+
+
+def test_the_core_dump_of_an_older_boot_is_not_this_ones(tmp_path: Path) -> None:
+    old = ("RESET_LOG", ["RSTLOG: n=255 coredump_seq=835",
+                         " #841 POWERON stm_last=0x01 stm_total=978 stm_wd=9 prev=0m app=Sampler"])
+    report = run_with(tmp_path, Board([APPS, ("WRAP_STATS", HEALTHY_WRAPS), old, DUMP], timeout=0.01))
+    assert report.passed is True, report.summary
+    assert report.data["crash"] == {"crashed": False, "boot": 841, "coredump_boot": 835}
+
+
+def test_the_reset_log_is_asked_again_while_the_board_restarts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(smoke, "RESTART_POLL_S", 0.01)
+    monkeypatch.setattr(smoke, "RESTART_S", 5.0)
+    asked = []
+
+    def read(link: Any) -> dict[str, Any]:
+        asked.append(1)
+        if len(asked) < 3:
+            raise HilError(TIMEOUT, "no RSTLOG: reply")
+        return {"crashed": False, "boot": 5, "coredump_boot": 0}
+
+    monkeypatch.setattr(smoke, "read_crash", read)
+    report = run_with(tmp_path, Board([APPS, ("WRAP_STATS", HEALTHY_WRAPS)],
+                                           timeout=0.01))
+    assert report.passed is True, report.summary
+    assert len(asked) == 3
+
+
+def test_a_board_that_does_not_come_back_fails(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(smoke, "RESTART_POLL_S", 0.01)
+    monkeypatch.setattr(smoke, "RESTART_S", 0.05)
+
+    def silent(link: Any) -> dict[str, Any]:
+        raise HilError(TIMEOUT, "no RSTLOG: reply")
+
+    monkeypatch.setattr(smoke, "read_crash", silent)
+    report = run_with(tmp_path, Board([APPS, ("WRAP_STATS", HEALTHY_WRAPS)],
+                                           timeout=0.01))
+    assert report.passed is False
+    assert "RESET_LOG FAILED: TIMEOUT: no RSTLOG: reply" in report.summary
+
+
+def test_wifi_verbs_unknown_without_the_wraps_check_are_an_old_firmware(tmp_path: Path) -> None:
+    report = run_with(tmp_path, FakeSerial([APPS, RESETS], timeout=0.01), wraps=False)
+    assert report.passed is True, report.summary
+    assert "this firmware has no FW_SLOTS or WIFI_STATUS" in report.summary
