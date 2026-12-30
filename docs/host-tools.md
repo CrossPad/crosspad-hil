@@ -90,8 +90,9 @@ profile (`crosspad-hil usb-mode set default`).
 
 MIDI + UAC2 (the USB-audio profile: the one a DAW sees, and the one a fresh
 board boots into) has no CDC endpoint. The companion verb set — the
-remote-control and read-only subset the board's BLE companion service allows —
-rides SysEx `0x1F` instead, in both profiles:
+remote-control and read-only subset of the CDC verbs — rides SysEx `0x1F`
+instead, in both profiles. (Firmware up to v1.2.3 offered the same set over a
+BLE control service; since platform-idf PR #142 Bluetooth carries MIDI only.)
 
 ```bash
 crosspad-hil companion UI_STATE
