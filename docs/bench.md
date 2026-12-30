@@ -91,6 +91,14 @@ crosspad-hil serve --client cp-tools      # the name others see while it holds t
 systemctl --user restart crosspad-midi-hub.service   # after upgrading crosspad-hil
 ```
 
+With more than one board attached a client names the one it means (`-d`), and
+the hub serves that one; a request without a name is `AMBIGUOUS_DEVICE`. The
+hub's MIDI port belongs to one board, so a second board in the MIDI+UAC2 profile
+is not reached through it. An ESP port and an STM console are paired into one
+device only when the host's USB tree leaves one choice (a single pair, or both
+under a hub no other candidate shares); otherwise `devices` lists them apart,
+with a `note` saying why.
+
 A client that finds no hub starts one (`midi hub run`, detached) and waits up
 to 3 s for it.
 
