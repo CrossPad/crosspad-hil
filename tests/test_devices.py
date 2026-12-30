@@ -678,3 +678,13 @@ def test_the_board_behind_its_own_hub_pairs_and_the_rest_stays_apart() -> None:
     by_serial = {d.serial: d for d in devs}
     assert by_serial["AAAA"].ports.console.path == "/dev/ttyACM1"
     assert by_serial["BBBB"].ports.console is None
+
+
+def test_the_device_listing_says_why_nothing_was_paired() -> None:
+    from crosspad_hil.cli import render_devices
+
+    devs = discover(backends(serial=[esp_cdc("/dev/ttyACM0", "AAAA", "1-2:1.0"),
+                                     esp_cdc("/dev/ttyACM2", "BBBB", "1-4:1.0"),
+                                     stm_vcp("/dev/ttyACM1", "STMA", "1-3:1.0")]))
+    text = render_devices([d.to_dict() for d in devs])
+    assert text.count("note: cannot tell which console") == 1

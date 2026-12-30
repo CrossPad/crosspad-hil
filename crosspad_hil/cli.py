@@ -211,6 +211,7 @@ def render_devices(devices: list[dict]) -> str:
 
         rows.append(f"{d['id']:<9} {d['usb_mode']:<11} {path('cdc'):<16} {path('console'):<16} "
                     f"{path('esp_midi')} / {path('stm_midi')} / {path('uac2')}")
+    rows += sorted({f"note: {d['note']}" for d in devices if d.get("note")})
     return "\n".join(rows)
 
 
