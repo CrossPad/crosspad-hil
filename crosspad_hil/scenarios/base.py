@@ -120,7 +120,10 @@ class Context:
             fresh = select(discover(), self.device.id)
         except HilError:
             return None
-        self.device = fresh
+        # One caught in the middle of a restart shows no CDC yet: kept, it would
+        # be taken for a board that has none, for the rest of the run.
+        if fresh.ports.cdc or fresh.usb_mode == UsbMode.AUDIO:
+            self.device = fresh
         return fresh.ports.cdc.path if fresh.ports.cdc else None
 
     def open_console(self, reset: bool = False) -> Console:
