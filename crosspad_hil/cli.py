@@ -120,8 +120,9 @@ def _holder(ns: argparse.Namespace) -> str | None:
 def _resolve(deps: CliDeps, ns: argparse.Namespace) -> Device:
     """The board a command is about to touch, after checking the bench lease."""
     dev = select(discover(deps.backends), getattr(ns, "device", None))
-    deps.lease().check(dev.id, _holder(ns), f"cli:{ns.command}",
-                       force=bool(getattr(ns, "bench_force", False)))
+    for device_id in dev.lease_ids():
+        deps.lease().check(device_id, _holder(ns), f"cli:{ns.command}",
+                           force=bool(getattr(ns, "bench_force", False)))
     return dev
 
 
@@ -1353,6 +1354,13 @@ def _bench_device(deps: CliDeps, ns: argparse.Namespace) -> str:
         return known[0]
 
 
+def _aliases(deps: CliDeps, device_id: str) -> list[str]:
+    try:
+        return next((d.aliases for d in discover(deps.backends) if d.id == device_id), [])
+    except (HilError, OSError):
+        return []
+
+
 def cmd_bench(deps: CliDeps, ns: argparse.Namespace) -> CmdResult:
     bench = deps.lease()
     sub = ns.bench_cmd
@@ -1372,6 +1380,9 @@ def cmd_bench(deps: CliDeps, ns: argparse.Namespace) -> CmdResult:
     device = _bench_device(deps, ns)
     force = bool(getattr(ns, "bench_force", False))
     if sub == "claim":
+        # a lease under another id of the same board refuses this claim too
+        for other in _aliases(deps, device):
+            bench.check(other, holder, "bench.claim", force=force)
         r = bench.claim(device, holder, ns.purpose or "",
                         None if ns.ttl is None else ns.ttl * 60.0, force=force)
         return CmdResult(r, r["message"], 0 if r["granted"] else 1)

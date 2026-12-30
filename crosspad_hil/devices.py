@@ -123,6 +123,13 @@ class Device:
     note: str | None = None
     # More than one board with an ESP side is attached: a request must name this one.
     shared_host: bool = False
+    # Other ids this board may hold a bench lease under: the id comes from the
+    # STM console when one is paired, and which one that is depends on what else
+    # is plugged in.
+    aliases: list[str] = field(default_factory=list)
+
+    def lease_ids(self) -> list[str]:
+        return [self.id, *self.aliases]
 
     def to_dict(self) -> dict:
         ports = {
@@ -635,6 +642,8 @@ class _Group:
     uac2: AudioCardInfo | None = None
     fallback_key: str = field(default="")
     note: str | None = None
+    # ports whose identity this group may also be known by
+    candidates: list[SerialPortInfo] = field(default_factory=list)
 
 
 def _shared_depth(a: str | None, b: str | None) -> int:
@@ -695,8 +704,10 @@ def _pair(esp_ports: list[SerialPortInfo], stm_ports: list[SerialPortInfo]) -> l
         stms = ", ".join(stm_ports[i].path for i in free_s)
         note = (f"cannot tell which console ({stms}) belongs to which ESP port ({esps}): "
                 "not paired. Unplug the other board, or give each board its own USB hub")
-    groups += [_Group(esp=esp_ports[i], note=note) for i in free_e]
-    groups += [_Group(stm=stm_ports[i], note=note) for i in free_s]
+    stm_left = [stm_ports[i] for i in free_s] if note else []
+    esp_left = [esp_ports[i] for i in free_e] if note else []
+    groups += [_Group(esp=esp_ports[i], note=note, candidates=stm_left) for i in free_e]
+    groups += [_Group(stm=stm_ports[i], note=note, candidates=esp_left) for i in free_s]
     return groups
 
 
@@ -774,6 +785,7 @@ def discover(backends: Backends | None = None) -> list[Device]:
                              uac2=uac2s[0] if uac2s else None, fallback_key=key))
 
     devices: list[Device] = []
+    keys: list[str] = []     # what tells two boards with one serial apart
     for g in groups:
         ports = Ports(
             cdc=g.esp if g.esp is not None and is_esp_cdc(g.esp) else None,
@@ -803,6 +815,18 @@ def discover(backends: Backends | None = None) -> list[Device]:
                               usb_mode=_infer_mode(ports), ports=ports,
                               board_rev=board_rev_from_pcb(pcb), pcb=pcb, fw_rev=fw_rev,
                               note=g.note))
+        others = [*g.candidates, *([g.esp] if g.esp is not None else [])]
+        devices[-1].aliases = [device_id_for(p.serial, p.path) for p in others]
+        port = g.stm or g.esp
+        keys.append((port.location or port.path) if port is not None else g.fallback_key)
+    # Ids must name one board: stock ESP images all report the serial "123456".
+    ids = [d.id for d in devices]
+    for d, key in zip(devices, keys, strict=True):
+        if ids.count(d.id) > 1:
+            d.aliases.append(d.id)
+            d.id = device_id_for(f"{d.serial}@{key}", key)
+    for d in devices:
+        d.aliases = sorted(set(d.aliases) - {d.id})
     if sum(d.has_esp_side() for d in devices) > 1:
         for d in devices:
             d.shared_host = True

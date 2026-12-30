@@ -544,9 +544,10 @@ class Daemon:
         if device is not None and not isinstance(device, str):
             raise HilError(BAD_ARGS, "'device' must be a string (id or port path)")
         dev = select(discover(self._backends), device)
-        self._bench.check(dev.id, _arg(args, "holder", str, None),
-                          getattr(self._tls, "op", "?"),
-                          force=_arg(args, "bench_force", bool, False))
+        for device_id in dev.lease_ids():
+            self._bench.check(device_id, _arg(args, "holder", str, None),
+                              getattr(self._tls, "op", "?"),
+                              force=_arg(args, "bench_force", bool, False))
         return dev
 
     # ----------------------------------------------------------------- bench lease
@@ -600,11 +601,20 @@ class Daemon:
         for device_id, holder in held:
             self._bench.touch(device_id, holder)
 
+    def _aliases(self, device_id: str) -> list[str]:
+        try:
+            return next((d.aliases for d in discover(self._backends) if d.id == device_id), [])
+        except (HilError, OSError):
+            return []
+
     def _op_bench_claim(self, args: dict) -> dict:
-        return self._bench.claim(self._bench_device(args), _arg(args, "holder", str),
-                                 _arg(args, "purpose", str, ""),
-                                 _arg(args, "ttl_s", (int, float), None),
-                                 force=_arg(args, "bench_force", bool, False))
+        device, holder = self._bench_device(args), _arg(args, "holder", str)
+        force = _arg(args, "bench_force", bool, False)
+        # a lease under another id of the same board refuses this claim too
+        for other in self._aliases(device):
+            self._bench.check(other, holder, "bench.claim", force=force)
+        return self._bench.claim(device, holder, _arg(args, "purpose", str, ""),
+                                 _arg(args, "ttl_s", (int, float), None), force=force)
 
     def _op_bench_renew(self, args: dict) -> dict:
         return self._bench.renew(self._bench_device(args), _arg(args, "holder", str),
@@ -630,6 +640,8 @@ class Daemon:
         device = self._bench_device(args, required=False)
         if device is None:
             return self._bench.check_all(holder, op, force=force)
+        for other in self._aliases(device):
+            self._bench.check(other, holder, op, force=force)
         return self._bench.check(device, holder, op, force=force)
 
     @contextmanager

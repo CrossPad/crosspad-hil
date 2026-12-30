@@ -498,3 +498,25 @@ def test_midi_hub_versions_prints_the_last_reading(lock_dir, monkeypatch):
     path.write_text("{not json")
     deps, out, _, _ = _deps([])
     assert cli.main(["midi", "hub", "versions"], deps=deps) == 2
+
+
+def test_a_second_board_does_not_open_a_claimed_one(tmp_path) -> None:
+    from crosspad_hil.bench import Bench
+
+    def ports(*extra):
+        return [SerialPortInfo(path=CDC, vid=0x303A, pid=0x3456, serial="AA",
+                               product="CrossPad", location="1-2:1.0"),
+                SerialPortInfo(path=CON, vid=0x0483, pid=0x5740, serial="STMA",
+                               product="CrossPad MIDI+Serial", location="1-3:1.0"), *extra]
+
+    listing = ports()
+    err = io.StringIO()
+    deps = cli.CliDeps(backends=Backends(list_serial=lambda: list(listing), list_midi=lambda: [],
+                                         list_audio=lambda: []),
+                       serial_factory=lambda *a, **k: FakeSerial([]), stdout=io.StringIO(),
+                       stderr=err, sleep=lambda s: None, bench=Bench(tmp_path / "bench.json"))
+    assert cli.main(["bench", "claim", "x", "--holder", "first"], deps=deps) == 0
+    listing[:] = ports(SerialPortInfo(path="/dev/ttyACM2", vid=0x303A, pid=0x3456, serial="BB",
+                                      product="CrossPad", location="1-4:1.0"))
+    assert cli.main(["-d", CDC, "cdc", "APP_LIST", "--holder", "second"], deps=deps) == 2
+    assert "BENCH_BUSY" in err.getvalue()
