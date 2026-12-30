@@ -55,10 +55,23 @@ class ConsoleParser:
         self._drops_re = re.compile(k["cdc_drops"])
         # hil_kit_churn: "ESP-ROM:esp32s3" in line → reboots += 1
         self._reboot: str = k["reboot"]
+        # A launcher's board: restarts its own lines announce (markers.yaml).
+        self._announced_res: list[re.Pattern[str]] = [
+            re.compile(p) for p in k.get("announced_restart", [])]
+        self._withdrawn_res: list[re.Pattern[str]] = [
+            re.compile(p) for p in k.get("announced_restart_withdrawn", [])]
+        self._announced_max = int(k.get("announced_restart_max", 0))
+        self._launcher_re = re.compile(k["launcher"]) if k.get("launcher") else None
 
         self._markers_seen: dict[str, int] = {}
         self._pending: set[str] = set(self._required)
         self._boot_complete = False
+        # The next banner was announced; how many were, in a row; the loops
+        # counted before the last announcement.
+        self._announced = False
+        self._announced_count = 0
+        self._loops_before = 0
+        self._launcher_seen = False
         self._reset_armed = True
         self._heap_block: list[int] = []
         self._in_heap_block = False
@@ -75,9 +88,21 @@ class ConsoleParser:
         self._markers_seen = {}
         self._pending = set(self._required)
         self._boot_complete = False
+        self._forget_announcements()
         self._reset_armed = True
         self._heap_block = []
         self._in_heap_block = False
+
+    def _forget_announcements(self) -> None:
+        self._announced = False
+        self._announced_count = 0
+        self._loops_before = 0
+        self._launcher_seen = False
+
+    def _loops(self) -> int:
+        """Boots nobody announced, past the first, since the last announcement."""
+        boots = max((self._markers_seen.get(m, 0) for m in self._boot_markers), default=0)
+        return max(0, boots - 1)
 
     def feed(self, seq: int, line: str) -> list[ConsoleEvent]:
         events: list[ConsoleEvent] = []
@@ -89,7 +114,23 @@ class ConsoleParser:
             self._reboots += 1
             self._pending = set(self._required)
             self._boot_complete = False
-            events.append(ConsoleEvent("reboot", seq, line, {"count": self._reboots}))
+            events.append(ConsoleEvent("reboot", seq, line, {
+                "count": self._reboots, "announced": self._announced}))
+            # Only here, with the restart seen: it closes the count of the boots
+            # so far and starts a new one.
+            if self._announced:
+                self._announced = False
+                self._loops_before += self._loops()
+                for marker in self._boot_markers:
+                    self._markers_seen.pop(marker, None)
+        if self._launcher_re is not None and self._launcher_re.search(line):
+            self._launcher_seen = True
+        # A restart announced and then not done: the next one is nobody's.
+        if self._announced and any(rx.search(line) for rx in self._withdrawn_res):
+            self._announced = False
+        if any(rx.search(line) for rx in self._announced_res):
+            self._announced_count += 1
+            self._announced = self._announced_count <= self._announced_max
         # Boot-loop counting (hil_smoke.evaluate): every boot marker occurrence is counted.
         for marker in self._boot_markers:
             if marker in line:
@@ -114,6 +155,8 @@ class ConsoleParser:
                 self._pending.discard(marker)
         if self._pending == set() and not self._boot_complete:
             self._boot_complete = True
+            self._announced = False
+            self._announced_count = 0
             events.append(ConsoleEvent("boot_complete", seq, line, {"missing": []}))
 
         # Fatal: first pattern wins (hil_stability breaks after the first hit).
@@ -163,9 +206,9 @@ class ConsoleParser:
         self._reboots = 0
         self._reset_reasons.clear()
         self._markers_seen = {}
+        self._forget_announcements()
 
     def snapshot(self) -> dict:
-        boots = max((self._markers_seen.get(m, 0) for m in self._boot_markers), default=0)
         return {
             "fatals": copy.deepcopy(self._fatals),
             "reboots": self._reboots,
@@ -174,7 +217,8 @@ class ConsoleParser:
             "markers_seen": dict(self._markers_seen),
             "boot_complete": self._boot_complete,
             "missing_markers": [m for m in self._required if m in self._pending],
-            "bootloops": max(0, boots - 1),
+            "bootloops": self._loops_before + self._loops(),
+            "launcher": self._launcher_seen,
             "heap": dict(self._heap),
             "kit_requests": copy.deepcopy(self._kit_requests),
             "cdc_drops": self._cdc_drops,

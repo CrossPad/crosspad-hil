@@ -193,6 +193,17 @@ def test_a_second_banner_is_a_reset_with_its_reason_and_context(tmp_path: Path) 
     assert kinds.count("reset") == 1 and "reset_reason" in kinds
 
 
+def test_a_launcher_starting_the_slot_is_no_reset(tmp_path: Path) -> None:
+    ctx, fake = make_ctx(tmp_path)
+    fake.feed([BANNER, "LAUNCHER: boot version=1 from=launcher reset=POWERON at=370 ms",
+               "LAUNCHER: starting slot A (countdown)"])
+    feed_later(fake, boot_lines(), 0.1)
+    rep = run(ctx, duration_hours=0.6 / 3600, silence_timeout=10.0)
+    assert rep.passed, rep.summary
+    assert rep.data["stats"]["resets"] == 0
+    assert rep.data["stats"]["incomplete_boots"] == 0
+
+
 def test_a_boot_that_never_completes_is_its_own_failure(tmp_path: Path) -> None:
     ctx, fake = make_ctx(tmp_path)
     fake.feed(boot_lines())

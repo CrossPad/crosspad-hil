@@ -400,7 +400,9 @@ class Console:
 
         from hil_smoke.py capture_boot: after the last required marker keep reading
         3 s for late errors; from hil_stability.py BOOT_WINDOW_S = 45 (knowledge
-        ``boot_timeout_s``) as the default deadline.
+        ``boot_timeout_s``) as the default deadline. A launcher on the console
+        moves the deadline by ``launcher_extra_s``: it counts down before it
+        starts the slot.
         """
         timeout = (
             float(timeout_s)
@@ -410,10 +412,14 @@ class Console:
         t0 = time.monotonic()
         deadline = t0 + timeout
         settle_until: float | None = None
+        launcher_extra = float(self._knowledge.get("launcher_extra_s", 0))
         with self._cond:
             while True:
                 snap = self._parser.snapshot()
                 now = time.monotonic()
+                if snap["launcher"] and launcher_extra:
+                    deadline += launcher_extra
+                    launcher_extra = 0.0
                 if snap["boot_complete"] and settle_until is None:
                     settle_until = now + settle_s
                 if settle_until is not None and now >= settle_until:
