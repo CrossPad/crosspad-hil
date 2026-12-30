@@ -633,3 +633,9 @@ def test_audio_cards_come_from_a_fresh_process(monkeypatch, platform):
     monkeypatch.setattr(devices, "_probe_json",
                         lambda code: [{"name": "Microphone (2- Crosspad Audio)", "in": 2}])
     assert [c.name for c in devices._sounddevice_list()] == ["Microphone (2- Crosspad Audio)"]
+
+
+def test_probe_does_not_import_from_the_working_directory(tmp_path, monkeypatch) -> None:
+    (tmp_path / "json.py").write_text("raise SystemExit('shadowed')\n")
+    monkeypatch.chdir(tmp_path)
+    assert devices._probe_json("import json\nprint(json.dumps(1))") == 1

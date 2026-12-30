@@ -448,6 +448,10 @@ print(json.dumps([{"name": str(d["name"]), "in": int(d.get("max_input_channels",
 
 def _probe_json(code: str):
     """Run a snippet in a fresh interpreter and parse its JSON, or None."""
+    # `-c` puts the working directory first on sys.path, so a json.py or
+    # rtmidi.py lying there would be run. Not `-I`: it would also drop the
+    # user site-packages a `pip install --user` lives in.
+    code = "import sys\nif sys.path and not sys.path[0]:\n    del sys.path[0]\n" + code
     try:
         p = subprocess.run([sys.executable, "-c", code], capture_output=True,
                            text=True, timeout=_PROBE_TIMEOUT_S, check=False,
