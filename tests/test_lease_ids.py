@@ -277,3 +277,101 @@ def test_the_status_of_a_board_shows_the_lease_under_its_other_id(bench) -> None
     _claim(bench, _host(E1, S1), E1, "first")
     dev = select(_host(E1, S1, E2), E1)
     assert bench.status(dev.id)["devices"][0]["lease"]["holder"] == "first"
+
+
+def _waiting(bench):
+    return {d["device"]: [q["holder"] for q in d["queue"]]
+            for d in bench.status()["devices"] if d["queue"]}
+
+
+def test_waiters_under_an_old_id_move_behind_the_next_holder(bench) -> None:
+    """Else the board is free and each of two waiters is told to wait for the other."""
+    alone, both = _host(E1, S1), _host(E1, S1, E2)
+    _claim(bench, alone, E1, "first")
+    for holder in ("second", "third"):
+        bench.clock.t += 1
+        assert not _claim(bench, both, E1, holder)["granted"]
+    _release(bench, both, E1, "first")
+    assert _claim(bench, both, E1, "second")["granted"]
+    bench.clock.t += 1
+    assert _claim(bench, both, E1, "fourth")["position"] == 2
+    assert _waiting(bench) == {select(both, E1).id: ["third", "fourth"]}
+    _release(bench, both, E1, "second")
+    assert not _claim(bench, both, E1, "fourth")["granted"]
+    assert _claim(bench, both, E1, "third")["granted"]
+    assert _waiting(bench) == {select(both, E1).id: ["fourth"]}
+
+
+def test_a_waiter_written_without_ids_keeps_its_board_when_moved(bench) -> None:
+    alone, both = _host(E1, S1), _host(E1, S1, E2)
+    bench.claim(alone[0].id, "first")
+    _claim(bench, alone, E1, "second")
+    bench.claim(alone[0].id, "older")
+    data = bench._load()
+    for q in data["devices"][alone[0].id]["queue"]:
+        if q["holder"] == "older":
+            del q["ids"], q["own"]
+    bench._save(data)
+    _release(bench, alone, E1, "first")
+    assert _claim(bench, both, E1, "second")["granted"]
+    _release(bench, both, E1, "second")
+    assert not _may(bench, alone, E1, "third")
+    assert _claim(bench, alone, E1, "older")["granted"]
+    assert not _waiting(bench)
+
+
+@pytest.mark.parametrize("first_in_line", [E1, S1])
+def test_two_boards_kept_for_two_waiters_go_to_the_one_who_waited_longer(
+        bench, first_in_line) -> None:
+    """The ESP port and the console it may own, each with a queue of its own."""
+    devs = _host(E1, S1, E2)
+    second_in_line = S1 if first_in_line == E1 else E1
+    _claim(bench, devs, E1, "holder")
+    _claim(bench, devs, S1, "holder")
+    _claim(bench, devs, first_in_line, "longer")
+    bench.clock.t += 1
+    _claim(bench, devs, second_in_line, "shorter")
+    _release(bench, devs, E1, "holder")
+    _release(bench, devs, S1, "holder")
+    assert not _claim(bench, devs, second_in_line, "shorter")["granted"]
+    assert _claim(bench, devs, first_in_line, "longer")["granted"]
+
+
+@pytest.mark.parametrize("used", [E1, E2])
+def test_using_one_board_does_not_renew_the_lease_on_the_other(bench, used) -> None:
+    devs = _host(E1, S1, E2)
+    for path in (E1, E2):
+        _claim(bench, devs, path, "first", ttl_s=100.0)
+    for _ in range(3):
+        bench.clock.t += 90
+        assert _may(bench, devs, used, "first")
+        lease_ids.touch(bench, select(devs, used).lease_ids(), "first")
+    assert _held(bench) == {select(devs, used).id: "first"}
+
+
+def test_the_daemons_keepalive_renews_the_board_in_use_only(bench) -> None:
+    import io
+
+    from crosspad_hil import serve
+
+    listing = backends(serial=[esp_cdc(E1, "AAAA", "1-2:1.0"), stm_vcp(S1, "STMA", "1-3:1.0"),
+                               esp_cdc(E2, "BBBB", "1-4:1.0")])
+    devs = discover(listing)
+    for path in (E1, E2):
+        _claim(bench, devs, path, "first", ttl_s=100.0)
+    daemon = serve.Daemon(io.StringIO(), io.StringIO(), backends=listing, bench=bench)
+    dev = daemon._resolve({"device": E1, "holder": "first"})
+    with daemon._bench_hold(dev.id, {"holder": "first"}):
+        for _ in range(3):
+            bench.clock.t += 90
+            daemon._bench_renewed_at = float("-inf")
+            daemon._bench_keepalive()
+    assert _held(bench) == {dev.id: "first"}
+
+
+def test_a_forced_claim_on_a_console_ends_the_leases_on_both_boards(bench) -> None:
+    devs = _host(E1, S1, E2)
+    _claim(bench, devs, E1, "first")
+    _claim(bench, devs, E2, "second")
+    assert _claim(bench, devs, S1, "third", force=True)["granted"]
+    assert _held(bench) == {select(devs, S1).id: "third"}

@@ -44,6 +44,12 @@ be told to belong to one board, a claim on a board keeps other sessions off that
 console too, and a claim on the console keeps them off every board it may belong
 to; two boards can still be held by two sessions, or claimed one after the other
 by one session, and `release` ends the lease on the board it names only.
+`bench claim --bench-force` on such a console ends the leases on every board it
+may belong to.
+
+crosspad-hil versions from before this keep one id per lease. While the wiring
+is ambiguous, an old and a new version on one table do not protect each other:
+on an upgrade, restart every daemon and the MIDI hub together.
 
 The state is one JSON file every process shares —
 `$XDG_STATE_HOME/crosspad-hil/bench.json` (`~/.local/state/...`), or

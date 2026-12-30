@@ -36,7 +36,7 @@ from .bench import Bench
 from .capture import CaptureSession
 from .cdc import CdcLink
 from .console import Console
-from .devices import Backends, Device, UsbMode, discover, select
+from .devices import Backends, BoardIds, Device, UsbMode, discover, select
 from .errors import (
     BAD_ARGS,
     CANCELLED,
@@ -367,7 +367,7 @@ class Daemon:
         # device id -> holder, for every task that holds a board: the sweep renews
         # those leases, so an hours-long scenario does not lose the board halfway.
         self._bench_keep: dict[str, tuple[str, int]] = {}
-        self._known_ids: dict[str, set[str]] = {}
+        self._known_ids: dict[str, BoardIds] = {}
         self._bench_keep_guard = threading.Lock()
         self._bench_renewed_at = 0.0
         self._tls = threading.local()
@@ -545,7 +545,9 @@ class Daemon:
         if device is not None and not isinstance(device, str):
             raise HilError(BAD_ARGS, "'device' must be a string (id or port path)")
         dev = select(discover(self._backends), device)
-        self._known_ids.setdefault(dev.id, set()).update(dev.lease_ids())
+        ids = dev.lease_ids()
+        known = self._known_ids.get(dev.id, ids)
+        self._known_ids[dev.id] = BoardIds(dict.fromkeys([*ids, *known]), own=ids.own | known.own)
         lease_ids.check(self._bench, dev.lease_ids(), _arg(args, "holder", str, None),
                         getattr(self._tls, "op", "?"),
                         force=_arg(args, "bench_force", bool, False))
@@ -608,10 +610,10 @@ class Daemon:
         except (HilError, OSError):
             return [device_id]
 
-    def _renewed_ids(self, device_id: str) -> list[str]:
+    def _renewed_ids(self, device_id: str) -> BoardIds:
         """The ids a long hold renews: those the board had when an op resolved it
         (no discovery here, and a board that moved keeps its lease)."""
-        return sorted(self._known_ids.get(device_id, set()) | {device_id})
+        return self._known_ids.get(device_id) or BoardIds([device_id])
 
     def _op_bench_claim(self, args: dict) -> dict:
         return lease_ids.claim(self._bench, self._lease_ids(self._bench_device(args)),

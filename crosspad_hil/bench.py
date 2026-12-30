@@ -315,8 +315,12 @@ class Bench:
     def _rivals(self, data: dict, board: BoardIds, holder: str | None, now: float) -> list[str]:
         """Where a lease of somebody else, or a board kept for the head of a queue,
         stands between ``holder`` and ``board``. A holder is stopped on a board it
-        has only by another lease on that same board."""
+        has only by another lease on that same board, and of two sessions waiting in
+        different queues the one who came first is not held up by the other."""
         mine = bool(holder and self._held(data, board, holder))
+        waiting = min(((float(q["since"]), k) for k, dev in data["devices"].items()
+                       for q in dev.get("queue") or []
+                       if q["holder"] == holder and board.is_board(_named_by(q, k))), default=None)
         found = []
         for k, dev in data["devices"].items():
             lease = dev.get("lease")
@@ -325,9 +329,11 @@ class Bench:
                 stands = lease["holder"] != holder and (
                     board.is_board(named) if mine else board.may_be(named))
             else:
-                reserved = self._reserved_for(dev, now)
-                stands = (reserved is not None and reserved[0] != holder and not mine
-                          and board.may_be(_named_by(dev["queue"][0], k)))
+                stands = False
+                if self._reserved_for(dev, now) is not None and not mine:
+                    head = dev["queue"][0]
+                    stands = (head["holder"] != holder and board.may_be(_named_by(head, k))
+                              and not (waiting and waiting < (float(head["since"]), k)))
             if stands:
                 found.append(k)
         return sorted(found, key=lambda k: (k != board[0], k))
@@ -346,6 +352,30 @@ class Bench:
         return left
 
     @staticmethod
+    def _gather_queue(data: dict, key: str, board: BoardIds) -> None:
+        """Whoever waits for ``board`` under another, free id waits under ``key`` now."""
+        here = data["devices"][key]
+        queue = here["queue"]
+        for k, dev in data["devices"].items():
+            if k == key or dev.get("lease") is not None:
+                continue
+            kept = []
+            for q in dev.get("queue") or []:
+                named = _named_by(q, k)
+                if board.may_be(named):
+                    queue.append({**q, "ids": list(named), "own": sorted(named.own)})
+                else:
+                    kept.append(q)
+            dev["queue"] = kept
+        line: list[dict] = []
+        for q in sorted(queue, key=lambda q: float(q["since"])):
+            named = _named_by(q, key)
+            if not any(p["holder"] == q["holder"] and named.is_board(_named_by(p, key))
+                       for p in line):
+                line.append(q)
+        here["queue"] = line
+
+    @staticmethod
     def _grant(dev: dict, board: BoardIds, holder: str, purpose: str, ttl: float,
                now: float) -> None:
         dev["lease"] = {"holder": holder, "purpose": purpose, "since": now, "ttl_s": ttl,
@@ -354,7 +384,7 @@ class Bench:
         dev["free_since"] = None
 
     def _take(self, data: dict, key: str, board: BoardIds, holder: str, now: float) -> None:
-        """End what is in the way under ``key``; whoever waited there waits behind the taker."""
+        """End what is in the way under ``key``."""
         dev = self._dev(data, key)
         lease, reserved = dev["lease"], self._reserved_for(dev, now)
         if lease is not None:
@@ -370,12 +400,6 @@ class Bench:
             over = f"{reserved[0]} (queue head)"
         self._log(f"bench: {holder} force-claimed {board[0]} from {over}")
         dev["lease"] = dev["free_since"] = None
-        if key != board[0]:
-            for q in dev["queue"]:
-                named = _named_by(q, key)
-                q.update(ids=list(named), own=sorted(named.own))
-            self._dev(data, board[0])["queue"] += dev["queue"]
-            dev["queue"] = []
 
     @staticmethod
     def _vacate(dev: dict, now: float) -> None:
@@ -459,6 +483,7 @@ class Bench:
                 if not held:
                     self._grant(dev, board, holder, purpose, ttl, now)
                 self._leave_queues(data, board, holder)
+                self._gather_queue(data, key, board)
             else:
                 key = rivals[0]
                 dev = self._dev(data, key)
@@ -600,13 +625,15 @@ class Bench:
         return {"allowed": True, "devices": results}
 
     def _touch_all(self, data: dict, board: BoardIds, holder: str, now: float) -> bool:
-        """Renew every lease ``holder`` has under any id of ``board``."""
+        """Renew ``holder``'s lease on ``board``; when it has none, those that may be on it.
+        A second board's lease must run out when only the first is used."""
+        leases = [data["devices"][k]["lease"] for k in self._held(data, board, holder)] or [
+            dev["lease"] for k, dev in data["devices"].items()
+            if (dev.get("lease") or {}).get("holder") == holder
+            and board.may_be(_named_by(dev["lease"], k))]
         changed = False
-        for k, dev in data["devices"].items():
-            lease = dev.get("lease")
-            if (lease is not None and lease["holder"] == holder
-                    and not set(board).isdisjoint(_named_by(lease, k))):
-                changed |= self._touch(lease, now)
+        for lease in leases:
+            changed |= self._touch(lease, now)
         return changed
 
     def touch(self, device: str | Sequence[str], holder: str | None) -> None:
