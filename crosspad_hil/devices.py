@@ -194,6 +194,12 @@ def device_id_for(serial: str | None, fallback: str) -> str:
     return "dev_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:4]
 
 
+def _located_id(port: SerialPortInfo) -> str:
+    """An id that tells two boards with one serial apart: by where they are plugged in."""
+    where = location_key(port.location) or port.path
+    return device_id_for(f"{port.serial}@{where}", where)
+
+
 # ---------------------------------------------------------------- predicates
 
 
@@ -785,7 +791,7 @@ def discover(backends: Backends | None = None) -> list[Device]:
                              uac2=uac2s[0] if uac2s else None, fallback_key=key))
 
     devices: list[Device] = []
-    keys: list[str] = []     # what tells two boards with one serial apart
+    named: list[SerialPortInfo | None] = []     # the port each id is made from
     for g in groups:
         ports = Ports(
             cdc=g.esp if g.esp is not None and is_esp_cdc(g.esp) else None,
@@ -815,16 +821,18 @@ def discover(backends: Backends | None = None) -> list[Device]:
                               usb_mode=_infer_mode(ports), ports=ports,
                               board_rev=board_rev_from_pcb(pcb), pcb=pcb, fw_rev=fw_rev,
                               note=g.note))
-        others = [*g.candidates, *([g.esp] if g.esp is not None else [])]
-        devices[-1].aliases = [device_id_for(p.serial, p.path) for p in others]
-        port = g.stm or g.esp
-        keys.append((port.location or port.path) if port is not None else g.fallback_key)
+        # From every port the board shows, whatever else is plugged in: the same
+        # set with one board attached as with two.
+        for p in (g.esp, g.stm, *g.candidates):
+            if p is not None:
+                devices[-1].aliases += [device_id_for(p.serial, p.path), _located_id(p)]
+        named.append(g.stm or g.esp)
     # Ids must name one board: stock ESP images all report the serial "123456".
     ids = [d.id for d in devices]
-    for d, key in zip(devices, keys, strict=True):
-        if ids.count(d.id) > 1:
+    for d, port in zip(devices, named, strict=True):
+        if ids.count(d.id) > 1 and port is not None:
             d.aliases.append(d.id)
-            d.id = device_id_for(f"{d.serial}@{key}", key)
+            d.id = _located_id(port)
     for d in devices:
         d.aliases = sorted(set(d.aliases) - {d.id})
     if sum(d.has_esp_side() for d in devices) > 1:

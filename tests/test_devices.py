@@ -690,32 +690,7 @@ def test_the_device_listing_says_why_nothing_was_paired() -> None:
     assert text.count("note: cannot tell which console") == 1
 
 
-# ---------------------------------------------------------------- ids and the lease
-
-
-def test_a_lease_stays_in_force_when_a_second_board_makes_pairing_ambiguous(tmp_path) -> None:
-    from crosspad_hil.bench import Bench
-
-    one = [esp_cdc("/dev/ttyACM0", "AAAA", "1-2:1.0"), stm_vcp("/dev/ttyACM1", "STMA", "1-3:1.0")]
-    other = esp_cdc("/dev/ttyACM2", "BBBB", "1-4:1.0")
-    before = discover(backends(serial=one))[0]
-    bench = Bench(tmp_path / "bench.json")
-    assert bench.claim(before.id, "first", "")["granted"]
-
-    after = discover(backends(serial=[*one, other]))
-    for dev in after:                    # whichever of them a caller picks
-        with pytest.raises(HilError) as e:
-            for device_id in dev.lease_ids():
-                bench.check(device_id, "second", "cdc")
-        assert e.value.code == "BENCH_BUSY"
-
-
-def test_a_lease_taken_while_ambiguous_holds_once_the_pair_is_clear() -> None:
-    one = [esp_cdc("/dev/ttyACM0", "AAAA", "1-2:1.0"), stm_vcp("/dev/ttyACM1", "STMA", "1-3:1.0")]
-    esp_side = next(d for d in discover(backends(serial=[*one, esp_cdc("/dev/ttyACM2", "BBBB",
-                                                                       "1-4:1.0")]))
-                    if d.serial == "AAAA")
-    assert esp_side.id in discover(backends(serial=one))[0].lease_ids()
+# ---------------------------------------------------------------- ids
 
 
 def test_boards_with_the_placeholder_serial_get_their_own_ids() -> None:

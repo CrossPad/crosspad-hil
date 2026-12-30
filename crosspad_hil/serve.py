@@ -25,7 +25,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import __version__, hub_link, midi_hub, verbs
+from . import __version__, hub_link, lease_ids, midi_hub, verbs
 from . import ble as ble_mod
 from . import capture as cap_mod
 from . import diagnose as diag
@@ -367,6 +367,7 @@ class Daemon:
         # device id -> holder, for every task that holds a board: the sweep renews
         # those leases, so an hours-long scenario does not lose the board halfway.
         self._bench_keep: dict[str, tuple[str, int]] = {}
+        self._known_ids: dict[str, set[str]] = {}
         self._bench_keep_guard = threading.Lock()
         self._bench_renewed_at = 0.0
         self._tls = threading.local()
@@ -544,10 +545,10 @@ class Daemon:
         if device is not None and not isinstance(device, str):
             raise HilError(BAD_ARGS, "'device' must be a string (id or port path)")
         dev = select(discover(self._backends), device)
-        for device_id in dev.lease_ids():
-            self._bench.check(device_id, _arg(args, "holder", str, None),
-                              getattr(self._tls, "op", "?"),
-                              force=_arg(args, "bench_force", bool, False))
+        self._known_ids.setdefault(dev.id, set()).update(dev.lease_ids())
+        lease_ids.check(self._bench, dev.lease_ids(), _arg(args, "holder", str, None),
+                        getattr(self._tls, "op", "?"),
+                        force=_arg(args, "bench_force", bool, False))
         return dev
 
     # ----------------------------------------------------------------- bench lease
@@ -599,31 +600,35 @@ class Daemon:
         with self._bench_keep_guard:
             held = [(d, h) for d, (h, _n) in self._bench_keep.items()]
         for device_id, holder in held:
-            self._bench.touch(device_id, holder)
+            lease_ids.touch(self._bench, self._renewed_ids(device_id), holder)
 
-    def _aliases(self, device_id: str) -> list[str]:
+    def _lease_ids(self, device_id: str) -> list[str]:
         try:
-            return next((d.aliases for d in discover(self._backends) if d.id == device_id), [])
+            return lease_ids.ids_for(discover(self._backends), device_id)
         except (HilError, OSError):
-            return []
+            return [device_id]
+
+    def _renewed_ids(self, device_id: str) -> list[str]:
+        """The ids a long hold renews: those the board had when an op resolved it
+        (no discovery here, and a board that moved keeps its lease)."""
+        return sorted(self._known_ids.get(device_id, set()) | {device_id})
 
     def _op_bench_claim(self, args: dict) -> dict:
-        device, holder = self._bench_device(args), _arg(args, "holder", str)
-        force = _arg(args, "bench_force", bool, False)
-        # a lease under another id of the same board refuses this claim too
-        for other in self._aliases(device):
-            self._bench.check(other, holder, "bench.claim", force=force)
-        return self._bench.claim(device, holder, _arg(args, "purpose", str, ""),
-                                 _arg(args, "ttl_s", (int, float), None), force=force)
+        return lease_ids.claim(self._bench, self._lease_ids(self._bench_device(args)),
+                               _arg(args, "holder", str), _arg(args, "purpose", str, ""),
+                               _arg(args, "ttl_s", (int, float), None),
+                               force=_arg(args, "bench_force", bool, False))
 
     def _op_bench_renew(self, args: dict) -> dict:
-        return self._bench.renew(self._bench_device(args), _arg(args, "holder", str),
-                                 _arg(args, "ttl_s", (int, float), None))
+        return lease_ids.renew(self._bench, self._lease_ids(self._bench_device(args)),
+                               _arg(args, "holder", str),
+                               _arg(args, "ttl_s", (int, float), None))
 
     def _op_bench_release(self, args: dict) -> dict:
-        return self._bench.release(self._bench_device(args), _arg(args, "holder", str),
-                                   _arg(args, "firmware_left", str, None),
-                                   force=_arg(args, "bench_force", bool, False))
+        return lease_ids.release(self._bench, self._lease_ids(self._bench_device(args)),
+                                 _arg(args, "holder", str),
+                                 _arg(args, "firmware_left", str, None),
+                                 force=_arg(args, "bench_force", bool, False))
 
     def _op_bench_status(self, args: dict) -> dict:
         device = _arg(args, "device", str, None)
@@ -640,9 +645,7 @@ class Daemon:
         device = self._bench_device(args, required=False)
         if device is None:
             return self._bench.check_all(holder, op, force=force)
-        for other in self._aliases(device):
-            self._bench.check(other, holder, op, force=force)
-        return self._bench.check(device, holder, op, force=force)
+        return lease_ids.check(self._bench, self._lease_ids(device), holder, op, force=force)
 
     @contextmanager
     def _dev_lock(self, device_id: str) -> Iterator[None]:
@@ -678,7 +681,8 @@ class Daemon:
         device_id = getattr(sess, "device_id", None)
         if device_id:
             # using an open handle is board activity too: it renews the holder's lease
-            self._bench.touch(device_id, _arg(args, "holder", str, None))
+            lease_ids.touch(self._bench, self._renewed_ids(device_id),
+                            _arg(args, "holder", str, None))
         return sess
 
     @contextmanager
