@@ -38,6 +38,19 @@ checks nothing; claims, releases and the queue work the same in every mode. The 
 `bench.check` is for tools that touch the board outside the daemon (idf.py, an
 ST-Link).
 
+A board's id depends on what else is plugged in, so a claim records every id the
+board answers to and an op is checked against all of them. When a console cannot
+be told to belong to one board, a claim on a board keeps other sessions off that
+console too, and a claim on the console keeps them off every board it may belong
+to; two boards can still be held by two sessions, or claimed one after the other
+by one session, and `release` ends the lease on the board it names only.
+`bench claim --bench-force` on such a console ends the leases on every board it
+may belong to.
+
+crosspad-hil versions from before this keep one id per lease. While the wiring
+is ambiguous, an old and a new version on one table do not protect each other:
+on an upgrade, restart every daemon and the MIDI hub together.
+
 The state is one JSON file every process shares —
 `$XDG_STATE_HOME/crosspad-hil/bench.json` (`~/.local/state/...`), or
 `$CROSSPAD_HIL_BENCH` — read and rewritten under an exclusive lock. With
@@ -90,6 +103,14 @@ crosspad-hil --no-hub cdc LED_STATE       # direct, as before (also CROSSPAD_HIL
 crosspad-hil serve --client cp-tools      # the name others see while it holds the port
 systemctl --user restart crosspad-midi-hub.service   # after upgrading crosspad-hil
 ```
+
+With more than one board attached a client names the one it means (`-d`), and
+the hub serves that one; a request without a name is `AMBIGUOUS_DEVICE`. The
+hub's MIDI port belongs to one board, so a second board in the MIDI+UAC2 profile
+is not reached through it. An ESP port and an STM console are paired into one
+device only when the host's USB tree leaves one choice (a single pair, or both
+under a hub no other candidate shares); otherwise `devices` lists them apart,
+with a `note` saying why.
 
 A client that finds no hub starts one (`midi hub run`, detached) and waits up
 to 3 s for it.

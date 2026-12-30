@@ -26,7 +26,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 
@@ -37,6 +37,7 @@ from crosspad_hil.errors import AMBIGUOUS_DEVICE, NO_DEVICE, HilError
 ESP_VID = 0x303A                       # hil_smoke.py ESPRESSIF_VID
 ESP_CDC_PIDS = {0x3456, 0x4001}        # requestBootloader.py ESPRESSIF_NORMAL_PIDS
 ESP_BOOT_PIDS = {0x1001, 0x0009}       # requestBootloader.py ESPRESSIF_BOOTLOADER_PIDS
+ESP_STOCK_SERIAL = "123456"            # what an ESP image without a serial of its own reports
 STM_VID = 0x0483                       # hil_smoke.py STM_BRIDGE_VID
 STM_PID = 0x5740                       # hil_smoke.py STM_BRIDGE_PID
 
@@ -110,6 +111,29 @@ class Ports:
         return out
 
 
+class BoardIds(tuple[str, ...]):
+    """The ids a bench lease on one board is matched by, the board's name first.
+
+    ``own`` are those only this board can report. The others may be a second
+    board's: a console nobody could pair, a serial number several boards share.
+    """
+
+    own: frozenset[str]
+
+    def __new__(cls, ids: Iterable[str], own: Iterable[str] | None = None) -> BoardIds:
+        self = super().__new__(cls, ids)
+        self.own = frozenset(self if own is None else own)
+        return self
+
+    def may_be(self, other: BoardIds) -> bool:
+        """The two may name one board. Two ESPs that could both be the owner of
+        one console are still two boards."""
+        return not (self.own.isdisjoint(other) and other.own.isdisjoint(self))
+
+    def is_board(self, other: BoardIds) -> bool:
+        return not self.own.isdisjoint(other.own)
+
+
 @dataclass
 class Device:
     id: str
@@ -119,6 +143,20 @@ class Device:
     board_rev: str | None = None
     pcb: int | None = None
     fw_rev: str | None = None
+    # Why a console or an ESP side was left unpaired, when that was a choice.
+    note: str | None = None
+    # More than one board with an ESP side is attached: a request must name this one.
+    shared_host: bool = False
+    # Other ids this board may hold a bench lease under: the id comes from the
+    # STM console when one is paired, and which one that is depends on what else
+    # is plugged in.
+    aliases: list[str] = field(default_factory=list)
+    # The aliases that may be another board's (``BoardIds``).
+    shared_aliases: list[str] = field(default_factory=list)
+
+    def lease_ids(self) -> BoardIds:
+        ids = [self.id, *self.aliases]
+        return BoardIds(ids, own=set(ids) - set(self.shared_aliases))
 
     def to_dict(self) -> dict:
         ports = {
@@ -133,6 +171,7 @@ class Device:
             "board_rev": self.board_rev,
             "pcb": self.pcb,
             "fw_rev": self.fw_rev,
+            "note": self.note,
             "ports": ports,
         }
 
@@ -180,6 +219,12 @@ def device_id_for(serial: str | None, fallback: str) -> str:
     """``"dev_" + sha1(serial or fallback)[:4]`` — stable across re-enumeration."""
     key = serial if serial else fallback
     return "dev_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:4]
+
+
+def _located_id(port: SerialPortInfo) -> str:
+    """An id that tells two boards with one serial apart: by where they are plugged in."""
+    where = location_key(port.location) or port.path
+    return device_id_for(f"{port.serial}@{where}", where)
 
 
 # ---------------------------------------------------------------- predicates
@@ -448,6 +493,10 @@ print(json.dumps([{"name": str(d["name"]), "in": int(d.get("max_input_channels",
 
 def _probe_json(code: str):
     """Run a snippet in a fresh interpreter and parse its JSON, or None."""
+    # `-c` puts the working directory first on sys.path, so a json.py or
+    # rtmidi.py lying there would be run. Not `-I`: it would also drop the
+    # user site-packages a `pip install --user` lives in.
+    code = "import sys\nif sys.path and not sys.path[0]:\n    del sys.path[0]\n" + code
     try:
         p = subprocess.run([sys.executable, "-c", code], capture_output=True,
                            text=True, timeout=_PROBE_TIMEOUT_S, check=False,
@@ -625,36 +674,73 @@ class _Group:
     stm_midi: MidiPortInfo | None = None
     uac2: AudioCardInfo | None = None
     fallback_key: str = field(default="")
+    note: str | None = None
+    # ports whose identity this group may also be known by
+    candidates: list[SerialPortInfo] = field(default_factory=list)
+
+
+def _shared_depth(a: str | None, b: str | None) -> int:
+    """How deep in the USB tree the hub both ports hang under sits.
+
+    0: different buses, 1: only the same bus (two ports of the computer), 2+: a hub.
+    """
+    ka, kb = location_key(a), location_key(b)
+    if not ka or not kb:
+        return 0
+    # "1-3.2" -> bus 1, port 3, port 2; the last one is the port itself
+    pa = ka.replace("-", ".").split(".")[:-1]
+    pb = kb.replace("-", ".").split(".")[:-1]
+    n = 0
+    for x, y in zip(pa, pb, strict=False):
+        if x != y:
+            break
+        n += 1
+    return n
 
 
 def _pair(esp_ports: list[SerialPortInfo], stm_ports: list[SerialPortInfo]) -> list[_Group]:
-    groups: list[_Group] = []
+    """ESP ports with the STM consoles of the same boards.
+
+    A lone pair is one board, wherever its two cables go. With more ports than
+    that, only two that share a hub no other candidate shares as closely are
+    paired; anything else stays apart and says so, as a wrong guess resets or
+    reads another board.
+    """
     if len(esp_ports) == 1 and len(stm_ports) == 1:
         return [_Group(esp=esp_ports[0], stm=stm_ports[0])]
-    scored: list[tuple[int, int, int]] = []
-    for ei, e in enumerate(esp_ports):
-        for si, s in enumerate(stm_ports):
-            ek, sk = location_key(e.location), location_key(s.location)
-            if not ek or not sk:
+    groups: list[_Group] = []
+    free_e = list(range(len(esp_ports)))
+    free_s = list(range(len(stm_ports)))
+
+    def depth(ei: int, si: int) -> int:
+        return _shared_depth(esp_ports[ei].location, stm_ports[si].location)
+
+    def only_best(candidates: list[int], score: Callable[[int], int]) -> int | None:
+        best = max((score(c) for c in candidates), default=0)
+        top = [c for c in candidates if score(c) == best]
+        return top[0] if best >= 2 and len(top) == 1 else None
+
+    paired = True
+    while paired:
+        paired = False
+        for ei in list(free_e):
+            si = only_best(free_s, lambda s, ei=ei: depth(ei, s))
+            if si is None or only_best(free_e, lambda e, si=si: depth(e, si)) != ei:
                 continue
-            n = common_prefix_len(ek, sk)
-            if n > 0:
-                scored.append((n, ei, si))
-    scored.sort(key=lambda t: (-t[0], t[1], t[2]))
-    used_e: set[int] = set()
-    used_s: set[int] = set()
-    for _n, ei, si in scored:
-        if ei in used_e or si in used_s:
-            continue
-        used_e.add(ei)
-        used_s.add(si)
-        groups.append(_Group(esp=esp_ports[ei], stm=stm_ports[si]))
-    for ei, e in enumerate(esp_ports):
-        if ei not in used_e:
-            groups.append(_Group(esp=e))
-    for si, s in enumerate(stm_ports):
-        if si not in used_s:
-            groups.append(_Group(stm=s))
+            free_e.remove(ei)
+            free_s.remove(si)
+            groups.append(_Group(esp=esp_ports[ei], stm=stm_ports[si]))
+            paired = True
+    note = None
+    if free_e and free_s:
+        esps = ", ".join(esp_ports[i].path for i in free_e)
+        stms = ", ".join(stm_ports[i].path for i in free_s)
+        note = (f"cannot tell which console ({stms}) belongs to which ESP port ({esps}): "
+                "not paired. Unplug the other board, or give each board its own USB hub")
+    stm_left = [stm_ports[i] for i in free_s] if note else []
+    esp_left = [esp_ports[i] for i in free_e] if note else []
+    groups += [_Group(esp=esp_ports[i], note=note, candidates=stm_left) for i in free_e]
+    groups += [_Group(stm=stm_ports[i], note=note, candidates=esp_left) for i in free_s]
     return groups
 
 
@@ -694,7 +780,8 @@ def discover(backends: Backends | None = None) -> list[Device]:
     def _known(p: SerialPortInfo) -> bool:
         return is_esp_cdc(p) or (p.serial or "").upper() in known
     groups = _pair([p for p in esp_serial if _known(p)], stm_serial)
-    spare = [g for g in groups if g.esp is None]
+    # A console left apart for being ambiguous is a known board's: not spare.
+    spare = [g for g in groups if g.esp is None and g.note is None]
     # A CrossPad in its audio profile has no serial port, only its MIDI port
     # and card: as many bridges as there are of those already have their ESP
     # (in enumeration order, as the ports are attached below) and are not
@@ -731,6 +818,8 @@ def discover(backends: Backends | None = None) -> list[Device]:
                              uac2=uac2s[0] if uac2s else None, fallback_key=key))
 
     devices: list[Device] = []
+    named: list[SerialPortInfo | None] = []     # the port each id is made from
+    owned: list[set[str]] = []                  # the ids of each one's own ports
     for g in groups:
         ports = Ports(
             cdc=g.esp if g.esp is not None and is_esp_cdc(g.esp) else None,
@@ -758,7 +847,35 @@ def discover(backends: Backends | None = None) -> list[Device]:
         fw_rev = fw_rev_from_bcd(g.esp.bcd) if g.esp is not None and is_esp_cdc(g.esp) else None
         devices.append(Device(id=device_id_for(id_serial, id_fallback), serial=serial,
                               usb_mode=_infer_mode(ports), ports=ports,
-                              board_rev=board_rev_from_pcb(pcb), pcb=pcb, fw_rev=fw_rev))
+                              board_rev=board_rev_from_pcb(pcb), pcb=pcb, fw_rev=fw_rev,
+                              note=g.note))
+        # From every port the board shows, whatever else is plugged in: the same
+        # set with one board attached as with two.
+        own_ids: set[str] = set()
+        for p in (g.esp, g.stm, *g.candidates):
+            if p is None:
+                continue
+            by_serial = device_id_for(p.serial, p.path)
+            devices[-1].aliases += [by_serial, _located_id(p)]
+            if p is g.esp or p is g.stm:
+                own_ids.add(_located_id(p))
+                if p.serial != ESP_STOCK_SERIAL:
+                    own_ids.add(by_serial)
+        owned.append(own_ids)
+        named.append(g.stm or g.esp)
+    # Ids must name one board: stock ESP images all report one serial.
+    ids = [d.id for d in devices]
+    for d, port in zip(devices, named, strict=True):
+        if ids.count(d.id) > 1 and port is not None:
+            d.aliases.append(d.id)
+            d.id = _located_id(port)
+    for d, own_ids in zip(devices, owned, strict=True):
+        d.aliases = sorted(set(d.aliases) - {d.id})
+        d.shared_aliases = [i for i in d.aliases
+                            if i not in own_ids or sum(i in o for o in owned) > 1]
+    if sum(d.has_esp_side() for d in devices) > 1:
+        for d in devices:
+            d.shared_host = True
     devices.sort(key=lambda d: (0 if d.has_esp_side() else 1))
     return devices
 
@@ -787,7 +904,8 @@ def select(devices: list[Device], device: str | None = None) -> Device:
             AMBIGUOUS_DEVICE,
             f"{len(with_esp)} CrossPads connected; pick one",
             hint="pass device=<id> (or a port path): "
-            + ", ".join(f"{d.id} [{d.usb_mode.value}]" for d in with_esp),
+            + ", ".join(f"{d.id} [{d.usb_mode.value}]" for d in with_esp)
+            + "".join(f"; {n}" for n in sorted({d.note for d in devices if d.note})),
             candidates=[d.to_dict() for d in with_esp],
         )
     for d in devices:

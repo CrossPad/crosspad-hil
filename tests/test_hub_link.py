@@ -34,7 +34,7 @@ def hub(monkeypatch):
         link.open()
         return link
 
-    core = HubCore(find_board=lambda: _dev(), link_factory=link_factory)
+    core = HubCore(find_board=lambda device=None: _dev(), link_factory=link_factory)
     core._knowledge_verbs = CDC_KNOWLEDGE["verbs"]
     srv = hub_ipc.Server(core.handle)
     srv.on_connect, srv.on_disconnect = core.connect, core.disconnect
@@ -230,3 +230,18 @@ def test_two_threads_taking_holds_at_once_never_refuse_each_other(hub):
     for h in holds:
         h.release()
     assert errors == []
+
+
+def test_the_link_names_its_board_only_when_the_host_has_several(hub):
+    seen = []
+    env_link = hub_link.open_link(_dev(), purpose="test")
+    env_link._conn.call = lambda op, args, **kw: seen.append(args) or {"ok": True}
+    env_link.send("KIT_STATUS")
+    env_link.close()
+    other = _dev()
+    other.shared_host = True
+    named = hub_link.open_link(other, purpose="test")
+    named._conn.call = lambda op, args, **kw: seen.append(args) or {"ok": True}
+    named.send("KIT_STATUS")
+    named.close()
+    assert "device" not in seen[0] and seen[1]["device"] == other.id

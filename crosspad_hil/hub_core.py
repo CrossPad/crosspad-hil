@@ -24,6 +24,7 @@ from typing import Any
 from crosspad_hil.cdc import is_err_line, resolve_expect
 from crosspad_hil.devices import Device, UsbMode
 from crosspad_hil.errors import (
+    AMBIGUOUS_DEVICE,
     BAD_ARGS,
     NO_CDC_IN_AUDIO_MODE,
     NO_DEVICE,
@@ -55,7 +56,7 @@ class _Exclusive:
 
 
 class HubCore:
-    def __init__(self, *, find_board: Callable[[], Device | None],
+    def __init__(self, *, find_board: Callable[[str | None], Device | None],
                  link_factory: Callable[[str], Any],
                  companion: Callable[[str, float], str] | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
@@ -70,8 +71,8 @@ class HubCore:
         self._q = threading.Lock()
         self._state = threading.Lock()
         self._idle_since: float | None = clock()
-        self._board_seen: Device | None = None
-        self._board_at: float | None = None
+        # by the device a request named, None for requests that named none
+        self._seen: dict[str | None, tuple[Device | None, float]] = {}
 
     # -- sessions ----------------------------------------------------------
 
@@ -116,16 +117,17 @@ class HubCore:
             timeout_s = args.get("timeout_s")
             return self._transact(session, str(args["cmd"]), args.get("expect"),
                                   None if timeout_s is None else float(timeout_s),
-                                  args.get("follow"))
+                                  args.get("follow"), args.get("device"))
         if op == "transact_multi":
             return self._transact_multi(session, args)
+        device = args.get("device")
         if op == "send":
             with self._port(session):
-                self._cdc_link("send").send(str(args["cmd"]))
+                self._cdc_link("send", device).send(str(args["cmd"]))
             return {"ok": True}
         if op == "burst":
             with self._port(session):
-                r = self._cdc_link("burst").burst([str(c) for c in args["cmds"]],
+                r = self._cdc_link("burst", device).burst([str(c) for c in args["cmds"]],
                                                   float(args["rate_hz"]))
             return dataclasses.asdict(r)
         raise HilError(BAD_ARGS, f"unknown hub op {op!r}")
@@ -178,12 +180,16 @@ class HubCore:
     # -- board -------------------------------------------------------------
 
     def _status(self) -> dict:
-        dev = self._discover(fresh=True)
+        note = None
+        try:
+            dev = self._discover(fresh=True)
+        except HilError as e:
+            dev, note = None, e.message
         with self._state:
             clients = [{"client": s.client, "purpose": s.purpose, "pid": s.pid}
                        for s in self._sessions.values()]
             holder = self._holder()
-        return {"running": True, "board": None if dev is None else dev.id,
+        return {"running": True, "board": None if dev is None else dev.id, "note": note,
                 "usb_mode": UsbMode.UNKNOWN.value if dev is None else dev.usb_mode.value,
                 "cdc_open": self._link is not None, "clients": clients, "lease": holder}
 
@@ -192,26 +198,26 @@ class HubCore:
         if link is not None:
             link.close()
 
-    def _discover(self, fresh: bool = False) -> Device | None:
+    def _discover(self, device: str | None = None, fresh: bool = False) -> Device | None:
         now = self._clock()
-        if fresh or self._board_at is None or now - self._board_at >= BOARD_CACHE_S:
-            self._board_seen = self._find_board()
-            self._board_at = now
-        return self._board_seen
+        seen = self._seen.get(device)
+        if fresh or seen is None or now - seen[1] >= BOARD_CACHE_S:
+            seen = self._seen[device] = (self._find_board(device), now)
+        return seen[0]
 
-    def _board(self, fresh: bool = False) -> Device:
-        dev = self._discover(fresh)
+    def _board(self, device: str | None = None, fresh: bool = False) -> Device:
+        dev = self._discover(device, fresh)
         if dev is None:
             raise HilError(NO_DEVICE, "no CrossPad attached",
                            hint="`crosspad-hil devices` lists what the host sees")
         return dev
 
-    def _cdc_link(self, what: str) -> Any:
+    def _cdc_link(self, what: str, device: str | None = None) -> Any:
         """Caller holds self._q."""
-        dev = self._board()
+        dev = self._board(device)
         if self._link is not None and not self._link.reader_alive():
             self._close_link()
-            dev = self._board(fresh=True)
+            dev = self._board(device, fresh=True)
         if dev.ports.cdc is None:
             self._close_link()
             if dev.usb_mode == UsbMode.AUDIO:
@@ -227,17 +233,25 @@ class HubCore:
             self._link = self._link_factory(path)
         return self._link
 
-    def _use_companion(self) -> bool:
-        dev = self._board()
-        return dev.ports.cdc is None and dev.usb_mode == UsbMode.AUDIO \
-            and self._companion is not None
+    def _use_companion(self, device: str | None = None) -> bool:
+        dev = self._board(device)
+        if dev.ports.cdc is not None or dev.usb_mode != UsbMode.AUDIO or self._companion is None:
+            return False
+        # The hub's MIDI port is one board's and cannot be aimed at a named one.
+        try:
+            self._discover(None)
+        except HilError as e:
+            if e.code == AMBIGUOUS_DEVICE:
+                return False
+            raise
+        return True
 
     def _transact(self, session: Any, cmd: str, expect: str | None, timeout_s: float | None,
-                  follow: bool | None) -> dict:
+                  follow: bool | None, device: str | None) -> dict:
         with self._port(session):
-            if self._use_companion():
+            if self._use_companion(device):
                 return self._companion_transact(cmd, expect)
-            r = self._cdc_link("transact").transact(cmd, expect=expect, timeout_s=timeout_s,
+            r = self._cdc_link("transact", device).transact(cmd, expect=expect, timeout_s=timeout_s,
                                                     follow=follow)
         return {"line": r.line, "parsed": r.parsed, "rtt_ms": r.rtt_ms,
                 "more_lines": r.more_lines, "extra_lines": r.extra_lines}
@@ -247,8 +261,9 @@ class HubCore:
         expect = args["expect"]
         prefixes = (expect,) if isinstance(expect, str) else tuple(expect)
         end = args.get("end")
+        device = args.get("device")
         with self._port(session):
-            if self._use_companion():
+            if self._use_companion(device):
                 lines = self._companion_lines(cmd)
                 kept = [ln for ln in lines if ln.startswith(prefixes)
                         or (end is not None and ln.startswith(end))]
@@ -259,7 +274,7 @@ class HubCore:
                     raise HilError(NOT_SUPPORTED, f"device replied {kept[0]}", cmd=cmd,
                                    reply=kept[0])
                 return {"lines": kept}
-            lines = self._cdc_link("transact_multi").transact_multi(
+            lines = self._cdc_link("transact_multi", device).transact_multi(
                 cmd, prefixes, end=end, idle_ms=int(args.get("idle_ms", MULTI_IDLE_MS)),
                 timeout_s=float(args.get("timeout_s", MULTI_TIMEOUT_S)))
         return {"lines": lines}

@@ -118,8 +118,10 @@ def connect_or_start(purpose: str, *, lock_dir: Path | None = None,
 class HubLink:
     """CdcLink's surface over the hub's control socket."""
 
-    def __init__(self, conn: hub_ipc.Connection, purpose: str = "") -> None:
+    def __init__(self, conn: hub_ipc.Connection, purpose: str = "",
+                 device: str | None = None) -> None:
         self.port = "hub"
+        self._device = device      # the board to talk to, when the host has several
         self._conn: hub_ipc.Connection | None = conn
         self._purpose = purpose
         self._verbs: dict[str, dict] = dict(load("cdc").get("verbs", {}))
@@ -130,6 +132,8 @@ class HubLink:
         if self._conn.closed:
             # A timeout or a restarted hub ended the last connection; one new one.
             self._conn = connect_or_start(self._purpose)
+        if self._device is not None:
+            args = {**args, "device": self._device}
         return self._conn.call(op, args, timeout_s=wait_s + RPC_MARGIN_S)
 
     def open(self, *args: Any, **kwargs: Any) -> None:
@@ -207,7 +211,8 @@ def open_link(device: Device, *, purpose: str, serial_factory: Callable[..., Any
     SysEx 0x1F), so nothing is checked here.
     """
     if not direct():
-        return HubLink(connect_or_start(purpose), purpose)
+        return HubLink(connect_or_start(purpose), purpose,
+                       device.id if device.shared_host else None)
     link = CdcLink(require_cdc(device, audio_hint), serial_factory=serial_factory,
                    purpose=purpose)
     link.open(port_resolver=port_resolver)

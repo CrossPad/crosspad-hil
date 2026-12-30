@@ -62,7 +62,14 @@ from typing import Any, Protocol
 from crosspad_hil import daw_launcher, fw_catalog, host_report, hub_ipc
 from crosspad_hil.cdc import CdcLink
 from crosspad_hil.devices import HUB_MIDI_NAME, Device, discover, is_esp_midi_name, select
-from crosspad_hil.errors import BAD_ARGS, NO_DEVICE, NOT_SUPPORTED, TIMEOUT, HilError
+from crosspad_hil.errors import (
+    AMBIGUOUS_DEVICE,
+    BAD_ARGS,
+    NO_DEVICE,
+    NOT_SUPPORTED,
+    TIMEOUT,
+    HilError,
+)
 from crosspad_hil.hub_core import HubCore
 from crosspad_hil.locks import PortLock
 from crosspad_hil.midi import (
@@ -654,10 +661,13 @@ def _close(*ports: Any) -> None:
             pass
 
 
-def _default_find_board() -> Device | None:
+def _default_find_board(device: str | None = None) -> Device | None:
     try:
-        return select(discover(), None)
-    except HilError:
+        return select(discover(), device)
+    except HilError as e:
+        # Two boards, or a name that matches none, is what the client must hear.
+        if device is not None or e.code == AMBIGUOUS_DEVICE:
+            raise
         return None
 
 
@@ -670,7 +680,7 @@ def _open_hub_link(port: str) -> CdcLink:
 def run(log: Callable[[str], None] = print, *, ports: Ports | None = None,
         sleep: Callable[[float], None] = time.sleep, rounds: int | None = None,
         clock: Callable[[], float] = time.monotonic, lock_dir: Path | None = None,
-        find_board: Callable[[], Device | None] | None = None,
+        find_board: Callable[[str | None], Device | None] | None = None,
         link_factory: Callable[[str], Any] | None = None) -> None:
     """Hold the hub open, arbitrate the board's port, follow the board and report to it.
 

@@ -10,7 +10,9 @@ from pathlib import Path
 import pytest
 
 from crosspad_hil import audio_nodes, bench, hub_ipc, locks, pins
+from crosspad_hil.devices import discover, select
 from crosspad_hil.errors import ENV, PORT_BUSY, HilError
+from tests.test_devices import backends, esp_cdc, stm_vcp
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX groups and modes")
 
@@ -363,3 +365,59 @@ def test_renewing_a_lease_left_in_the_other_table_is_an_answer(shared, tmp_path,
         b.renew("dev_1", "vscode-guireg")
     assert "claim" in e.value.hint
     assert b.claim("dev_1", "vscode-guireg")["granted"]
+
+
+# --------------------------------------------------------------------------- one board, several ids
+
+def _board_seen(*others):
+    """The first board's lease ids: alone, or beside the ports in ``others``."""
+    ports = {"esp1": esp_cdc("/dev/fake-acm0", "AAAA", "1-2:1.0"),
+             "stm1": stm_vcp("/dev/fake-acm1", "STMA", "1-3:1.0"),
+             "esp2": esp_cdc("/dev/fake-acm2", "BBBB", "1-4:1.0")}
+    devs = discover(backends(serial=[ports[p] for p in ("esp1", *others)]))
+    return select(devs, "/dev/fake-acm0").lease_ids()
+
+
+@pytest.mark.parametrize("old_format", [True, False], ids=["one id", "every id"])
+@pytest.mark.parametrize(("then", "now"), [
+    (("stm1",), ("stm1", "esp2")),      # named after its console, then after its ESP port
+    ((), ("stm1",)),                    # the other way round
+], ids=["console paired then", "console paired now"])
+def test_an_old_sessions_lease_refuses_the_board_under_its_other_id(
+        shared, tmp_path, monkeypatch, then, now, old_format):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    before, after = _board_seen(*then), _board_seen(*now)
+    assert before[0] != after[0]
+    old = bench.Bench(bench.user_bench_path())
+    old.claim(before[0] if old_format else before, "vscode-guireg")
+    b = bench.Bench()
+    for refused in (lambda: b.check(after, "nightly", "cdc"),
+                    lambda: b.check(after, None, "cdc"),
+                    lambda: b.claim(after, "nightly")):
+        with pytest.raises(HilError) as e:
+            refused()
+        assert e.value.code == "BENCH_BUSY" and "vscode-guireg" in e.value.message
+    assert b.check(after, "vscode-guireg", "cdc")["allowed"]
+    (seen,) = b.status(after)["other_table"]["leases"]
+    assert seen["device"] == before[0] and seen["holder"] == "vscode-guireg"
+    assert b.status("dev_none")["other_table"]["leases"] == []
+
+    assert b.claim(after, "nightly", force=True)["granted"]
+    assert b.check(after, "nightly", "cdc")["allowed"]
+    assert b.check_all("nightly", "flash.stm")["allowed"]
+    with pytest.raises(HilError):
+        b.check(after, "codex", "cdc")
+
+
+def test_a_forced_claim_goes_over_every_old_lease_on_the_board(shared, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    paired = _board_seen("stm1")
+    old = bench.Bench(bench.user_bench_path())
+    for dev_id, holder in ((_board_seen()[0], "vscode-a"), (paired[0], "vscode-b")):
+        assert old.claim(dev_id, holder)["granted"]
+    b = bench.Bench()
+    assert b.claim(paired, "nightly", force=True)["granted"]
+    assert b.check(paired, "nightly", "cdc")["allowed"]
+    kinds = [(h["kind"], h["over"].split(" ")[0]) for d in b.status()["devices"]
+             for h in d["history"]]
+    assert sorted(kinds) == [("force", "vscode-a"), ("force", "vscode-b")]

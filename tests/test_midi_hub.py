@@ -410,7 +410,7 @@ def _wait_endpoint(lock_dir: Path) -> None:
 def _run_in_thread(lock_dir: Path, rounds: int) -> threading.Thread:
     t = threading.Thread(target=mh.run, kwargs=dict(
         log=lambda _: None, ports=FakePorts(), sleep=lambda s: time.sleep(0.01),
-        rounds=rounds, lock_dir=lock_dir, find_board=lambda: None,
+        rounds=rounds, lock_dir=lock_dir, find_board=lambda device=None: None,
         link_factory=lambda port: None))
     t.start()
     return t
@@ -436,7 +436,7 @@ def test_second_hub_exits_quietly(tmp_path: Path) -> None:
     lines: list[str] = []
     try:
         mh.run(lines.append, ports=FakePorts(), sleep=lambda s: None, rounds=5,
-               lock_dir=tmp_path, find_board=lambda: None, link_factory=lambda port: None)
+               lock_dir=tmp_path, find_board=lambda device=None: None, link_factory=lambda port: None)
         assert not hub_ipc.endpoint_file(tmp_path).exists()
         assert any("another hub is running" in ln for ln in lines)
     finally:
@@ -511,7 +511,7 @@ def test_a_failed_start_gives_the_singleton_back(tmp_path: Path, monkeypatch) ->
     monkeypatch.setattr(mh.hub_ipc.Server, "start", refuse)
     with pytest.raises(OSError):
         mh.run(lambda _: None, ports=FakePorts(), sleep=lambda s: None, rounds=1,
-               lock_dir=tmp_path, find_board=lambda: None, link_factory=lambda port: None)
+               lock_dir=tmp_path, find_board=lambda device=None: None, link_factory=lambda port: None)
     again = PortLock(mh.HUB_LOCK_KEY, "hub", lock_dir=tmp_path)
     again.acquire()
     again.release()
