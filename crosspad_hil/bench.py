@@ -304,6 +304,14 @@ class Bench:
             return None
         return str(dev["queue"][0]["holder"]), until
 
+    def _in_use(self, key: str, dev: dict, now: float) -> BoardIds | None:
+        """The board leased, or kept for the head of the queue, under ``key``."""
+        if dev.get("lease") is not None:
+            return _named_by(dev["lease"], key)
+        if self._reserved_for(dev, now) is not None:
+            return _named_by(dev["queue"][0], key)
+        return None
+
     def _held(self, data: dict, board: BoardIds, holder: str) -> list[str]:
         """Where ``holder``'s lease on ``board`` is kept: one place, or two when its
         two sides were claimed apart. The place named after ``board`` comes first."""
@@ -658,19 +666,18 @@ class Bench:
                     return self._lease_view(lease, now)
         return None
 
-    def status(self, device: str | None = None, history: int = 10) -> dict:
+    def status(self, device: str | Sequence[str] | None = None, history: int = 10) -> dict:
         with self._txn() as (data, now, _dirty):
             if device is None:
                 names = sorted(data["devices"])
             else:
-                # Leased under another of its ids: that entry comes first.
-                names = [k for k, dev in sorted(data["devices"].items()) if k != device
-                         and dev.get("lease") and device in _named_by(dev["lease"], k)]
-                own = data["devices"].get(device)
-                if own is not None and own.get("lease"):
-                    names.insert(0, device)
-                elif own is not None or not names:
-                    names.append(device)
+                # What refuses an op on the board comes first, under whichever id it is kept.
+                board = _board(device)
+                names = [k for k, dev in data["devices"].items()
+                         if (named := self._in_use(k, dev, now)) and board.may_be(named)]
+                names.sort(key=lambda k: (k != board[0], k))
+                if board[0] not in names and (board[0] in data["devices"] or not names):
+                    names.append(board[0])
             # _dev() may add an empty entry for an unknown device; nothing is written back.
             devices = [self._device_view(n, self._dev(data, n), now, history) for n in names]
         return {"now": now, "now_at": _hhmm(now), "path": str(self.path), "devices": devices}

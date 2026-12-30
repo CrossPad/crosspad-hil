@@ -277,6 +277,12 @@ def test_the_status_of_a_board_shows_the_lease_under_its_other_id(bench) -> None
     _claim(bench, _host(E1, S1), E1, "first")
     dev = select(_host(E1, S1, E2), E1)
     assert bench.status(dev.id)["devices"][0]["lease"]["holder"] == "first"
+    old = Bench(bench.path.with_name("old.json"), clock=bench.clock)
+    old.claim(_host(E1, S1)[0].id, "first")                      # one id, as main writes it
+    old.claim(_host(E1, S1)[0].id, "second")
+    assert old.status(dev.lease_ids())["devices"][0]["lease"]["holder"] == "first"
+    old.release(_host(E1, S1)[0].id, "first")
+    assert old.status(dev.lease_ids())["devices"][0]["reserved_for"]["holder"] == "second"
 
 
 def _waiting(bench):

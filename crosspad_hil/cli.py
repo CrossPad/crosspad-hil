@@ -1367,7 +1367,7 @@ def cmd_bench(deps: CliDeps, ns: argparse.Namespace) -> CmdResult:
         device = getattr(ns, "device", None)
         if device and not device.startswith("dev_"):
             device = _bench_device(deps, ns)
-        status = bench.status(device, history=ns.history)
+        status = bench.status(_lease_ids(deps, device) if device else None, history=ns.history)
         if sub == "md" and ns.write:
             write_markdown(ns.write, status)
             return CmdResult({"written": ns.write, **status}, f"wrote {ns.write}")

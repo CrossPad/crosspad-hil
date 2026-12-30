@@ -636,7 +636,8 @@ class Daemon:
         device = _arg(args, "device", str, None)
         if device is not None and not device.startswith("dev_"):
             device = self._bench_device(args)
-        return self._bench.status(device, history=_arg(args, "history", int, 10))
+        return self._bench.status(self._lease_ids(device) if device else None,
+                                  history=_arg(args, "history", int, 10))
 
     def _op_bench_check(self, args: dict) -> dict:
         """For callers that touch the board outside the daemon (idf.py, an ST-Link):
