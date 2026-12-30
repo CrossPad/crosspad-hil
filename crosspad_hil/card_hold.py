@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -68,7 +68,11 @@ def _restore(_link: Any, value: Any) -> bool:
 pins.RESTORERS[PIN_KEY] = _restore
 
 
-def pause_permit(bench: Bench, device: str | None,
+def _name(device: str | Sequence[str] | None) -> str | None:
+    return device if device is None or isinstance(device, str) else device[0]
+
+
+def pause_permit(bench: Bench, device: str | Sequence[str] | None,
                  holder: str | None) -> tuple[dict[str, Any] | None, str | None]:
     """``(holder's lease on device, None)`` when this run may pause the service,
     else ``(None, why not)``."""
@@ -77,13 +81,14 @@ def pause_permit(bench: Bench, device: str | None,
     if not device:
         return None, "this run names no device"
     try:
-        lease = bench.status(device, history=0)["devices"][0].get("lease")
+        lease = bench.lease_on(device, holder)
     except (OSError, HilError) as e:
         return None, f"the bench lease could not be read: {e}"
+    name = _name(device)
     if lease is None:
-        return None, f"nobody holds the bench lease on {device}"
+        return None, f"nobody holds the bench lease on {name}"
     if lease["holder"] != holder:
-        return None, f"the bench lease on {device} is {lease['holder']}'s, not {holder}'s"
+        return None, f"the bench lease on {name} is {lease['holder']}'s, not {holder}'s"
     return lease, None
 
 
@@ -96,7 +101,7 @@ def _for_how_long(expected_s: float | None, clock: Callable[[], float]) -> str:
 
 
 @contextmanager
-def exclusive_card(log: Callable[[str], None], *, device: str | None = None,
+def exclusive_card(log: Callable[[str], None], *, device: str | Sequence[str] | None = None,
                    holder: str | None = None, expected_s: float | None = None,
                    enabled: bool = True, run: Run | None = None,
                    sleep: Callable[[float], None] | None = None,
@@ -104,7 +109,8 @@ def exclusive_card(log: Callable[[str], None], *, device: str | None = None,
                    clock: Callable[[], float] = time.time) -> Iterator[dict[str, Any]]:
     """Pause the audio-nodes service for the ``with`` block; ``{"paused": bool, ...}``.
 
-    Only for ``holder`` holding the bench lease on ``device`` (``holder``
+    Only for ``holder`` holding the bench lease on ``device``, an id or all of a
+    board's (``holder``
     defaults to ``$CROSSPAD_BENCH_HOLDER``); otherwise ``"refused"`` says why
     and the service is left running. Nothing to do when disabled or when the
     service is not running. A pause an unfinished run left in the journal is
@@ -141,7 +147,7 @@ def exclusive_card(log: Callable[[str], None], *, device: str | None = None,
     span = _for_how_long(expected_s, clock)
     info.update(paused=True, holder=holder, expected_s=expected_s,
                 lease_expires_at=lease.get("expires_at"))
-    log(f"{UNIT_NAME} paused by {holder} (bench lease on {device} until "
+    log(f"{UNIT_NAME} paused by {holder} (bench lease on {_name(device)} until "
         f"{lease.get('expires_at')}) {span}: crosspad_out / crosspad_mic are gone "
         "for every session until it runs again")
     sleep(RELEASE_S)
@@ -164,5 +170,5 @@ def for_run(ctx: Any, data: dict[str, Any] | None = None, *, enabled: bool = Tru
         def log(m: str, _log: Callable[[str], None] = ctx.log) -> None:
             _log(m)
             data.setdefault("card_hold_log", []).append(m)
-    return exclusive_card(log, device=ctx.device.id, holder=getattr(ctx, "holder", None),
+    return exclusive_card(log, device=ctx.device.lease_ids(), holder=getattr(ctx, "holder", None),
                           expected_s=expected_s, enabled=enabled, **kw)

@@ -21,7 +21,14 @@ not asked again within ``QUEUE_TTL_S`` drops out of the queue.
 State is one JSON file shared by every process on the machine — each
 crosspad-mcp session runs a daemon of its own — so every operation is a
 read-modify-write under an exclusive lock on a sidecar file, and the JSON is
-replaced atomically. ``force`` overrides a refusal and is written into the
+replaced atomically.
+
+A board answers to several ids, and which one comes first depends on what else
+is plugged in. An operation takes one id or all of a board's (``BoardIds``); a
+lease records those it was claimed with, and stands in the way of every board
+that may be the one it names. The table keeps it under the first of them.
+
+``force`` overrides a refusal and is written into the
 device's history, so the override is never silent.
 """
 from __future__ import annotations
@@ -33,12 +40,13 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from . import locks
+from .devices import BoardIds
 from .errors import BAD_ARGS, BENCH_BUSY, HilError
 
 _log = logging.getLogger("crosspad_hil.bench")
@@ -103,6 +111,20 @@ def _text(value: Any, name: str, *, required: bool = True) -> str:
     if not isinstance(value, str):
         raise HilError(BAD_ARGS, f"{name!r} must be a string")
     return value.strip()
+
+
+def _board(device: str | Sequence[str]) -> BoardIds:
+    if isinstance(device, BoardIds):
+        return device
+    if isinstance(device, (list, tuple)):
+        return BoardIds(device, own=device[:1])
+    return BoardIds([_text(device, "device")])
+
+
+def _named_by(entry: dict, device: str) -> BoardIds:
+    """The board a lease or a queue entry kept under ``device`` is for (an older
+    crosspad-hil writes no ids)."""
+    return BoardIds(entry.get("ids") or [device], own=entry.get("own") or [device])
 
 
 def _ttl(ttl_s: float | int | None) -> float:
@@ -282,14 +304,78 @@ class Bench:
             return None
         return str(dev["queue"][0]["holder"]), until
 
+    def _held(self, data: dict, board: BoardIds, holder: str) -> list[str]:
+        """Where ``holder``'s lease on ``board`` is kept: one place, or two when its
+        two sides were claimed apart. The place named after ``board`` comes first."""
+        found = [k for k, dev in data["devices"].items()
+                 if (dev.get("lease") or {}).get("holder") == holder
+                 and board.is_board(_named_by(dev["lease"], k))]
+        return sorted(found, key=lambda k: (k != board[0], k))
+
+    def _rivals(self, data: dict, board: BoardIds, holder: str | None, now: float) -> list[str]:
+        """Where a lease of somebody else, or a board kept for the head of a queue,
+        stands between ``holder`` and ``board``. A holder is stopped on a board it
+        has only by another lease on that same board."""
+        mine = bool(holder and self._held(data, board, holder))
+        found = []
+        for k, dev in data["devices"].items():
+            lease = dev.get("lease")
+            if lease is not None:
+                named = _named_by(lease, k)
+                stands = lease["holder"] != holder and (
+                    board.is_board(named) if mine else board.may_be(named))
+            else:
+                reserved = self._reserved_for(dev, now)
+                stands = (reserved is not None and reserved[0] != holder and not mine
+                          and board.may_be(_named_by(dev["queue"][0], k)))
+            if stands:
+                found.append(k)
+        return sorted(found, key=lambda k: (k != board[0], k))
+
     @staticmethod
-    def _grant(dev: dict, holder: str, purpose: str, ttl: float, now: float) -> dict:
-        lease = {"holder": holder, "purpose": purpose, "since": now, "ttl_s": ttl,
-                 "renewed": now, "expires": now + ttl}
-        dev["lease"] = lease
-        dev["queue"] = [q for q in dev["queue"] if q["holder"] != holder]
+    def _leave_queues(data: dict, board: BoardIds, holder: str) -> list[str]:
+        """Drop ``holder``'s places in line for ``board``; where they were."""
+        left = []
+        for k, dev in data["devices"].items():
+            queue = dev.get("queue") or []
+            kept = [q for q in queue
+                    if q["holder"] != holder or not board.is_board(_named_by(q, k))]
+            if len(kept) != len(queue):
+                dev["queue"] = kept
+                left.append(k)
+        return left
+
+    @staticmethod
+    def _grant(dev: dict, board: BoardIds, holder: str, purpose: str, ttl: float,
+               now: float) -> None:
+        dev["lease"] = {"holder": holder, "purpose": purpose, "since": now, "ttl_s": ttl,
+                        "renewed": now, "expires": now + ttl,
+                        "ids": list(board), "own": sorted(board.own)}
         dev["free_since"] = None
-        return lease
+
+    def _take(self, data: dict, key: str, board: BoardIds, holder: str, now: float) -> None:
+        """End what is in the way under ``key``; whoever waited there waits behind the taker."""
+        dev = self._dev(data, key)
+        lease, reserved = dev["lease"], self._reserved_for(dev, now)
+        if lease is not None:
+            over = lease["holder"]
+            self._history(dev, {"kind": "taken", "holder": over,
+                                "purpose": lease.get("purpose", ""),
+                                "since": lease["since"], "until": now,
+                                "by": holder, "firmware_left": None})
+        else:
+            assert reserved is not None
+            self._history(dev, {"kind": "force", "holder": holder, "over": reserved[0],
+                                "op": "bench.claim", "at": now})
+            over = f"{reserved[0]} (queue head)"
+        self._log(f"bench: {holder} force-claimed {board[0]} from {over}")
+        dev["lease"] = dev["free_since"] = None
+        if key != board[0]:
+            for q in dev["queue"]:
+                named = _named_by(q, key)
+                q.update(ids=list(named), own=sorted(named.own))
+            self._dev(data, board[0])["queue"] += dev["queue"]
+            dev["queue"] = []
 
     @staticmethod
     def _vacate(dev: dict, now: float) -> None:
@@ -341,172 +427,168 @@ class Bench:
 
     # ----------------------------------------------------------------- operations
 
-    def claim(self, device: str, holder: str, purpose: str = "", ttl_s: float | None = None,
-              *, force: bool = False) -> dict:
+    def claim(self, device: str | Sequence[str], holder: str, purpose: str = "",
+              ttl_s: float | None = None, *, force: bool = False) -> dict:
         """Take the board, or join the queue behind whoever has it.
 
         Claiming again while holding renews (and may change ttl/purpose);
         claiming again while queued keeps the place and refreshes it.
         ``force`` takes the board from the current holder; that is logged.
         """
-        device = _text(device, "device")
+        board = _board(device)
         holder = _text(holder, "holder")
         purpose = _text(purpose, "purpose", required=False)
         ttl = _ttl(ttl_s)
         with self._txn() as (data, now, dirty):
-            dev = self._dev(data, device)
             dirty[0] = True
-            lease = dev["lease"]
-            reserved = self._reserved_for(dev, now)
-            if lease is not None and lease["holder"] == holder:
-                self._touch(lease, now, ttl)
-                if purpose:
-                    lease["purpose"] = purpose
-                granted = True
-            elif lease is None and (reserved is None or reserved[0] == holder):
-                lease = self._grant(dev, holder, purpose, ttl, now)
-                granted = True
-            elif force:
-                taken_from = lease["holder"] if lease is not None else None
-                if lease is not None:
-                    self._history(dev, {"kind": "taken", "holder": lease["holder"],
-                                        "purpose": lease.get("purpose", ""),
-                                        "since": lease["since"], "until": now,
-                                        "by": holder, "firmware_left": None})
-                else:
-                    assert reserved is not None
-                    self._history(dev, {"kind": "force", "holder": holder, "over": reserved[0],
-                                        "op": "bench.claim", "at": now})
-                over = taken_from if taken_from is not None else f"{reserved[0]} (queue head)"
-                self._log(f"bench: {holder} force-claimed {device} from {over}")
-                lease = self._grant(dev, holder, purpose, ttl, now)
-                granted = True
+            rivals = self._rivals(data, board, holder, now)
+            granted = force or not rivals
+            if granted:
+                for k in rivals:
+                    self._take(data, k, board, holder, now)
+                held = self._held(data, board, holder)
+                for k in held:
+                    lease = data["devices"][k]["lease"]
+                    self._touch(lease, now, ttl)
+                    if purpose:
+                        lease["purpose"] = purpose
+                    own = set(_named_by(lease, k).own) | board.own
+                    lease.update(ids=sorted(own | set(board)), own=sorted(own))
+                key = held[0] if held else board[0]
+                dev = self._dev(data, key)
+                if not held:
+                    self._grant(dev, board, holder, purpose, ttl, now)
+                self._leave_queues(data, board, holder)
             else:
-                granted = False
-                entry = next((q for q in dev["queue"] if q["holder"] == holder), None)
+                key = rivals[0]
+                dev = self._dev(data, key)
+                entry = next((q for q in dev["queue"] if q["holder"] == holder
+                              and board.is_board(_named_by(q, key))), None)
                 if entry is None:
                     entry = {"holder": holder, "purpose": purpose, "since": now, "ttl_s": ttl}
                     dev["queue"].append(entry)
                 elif purpose:
                     entry["purpose"] = purpose
-                entry["ttl_s"] = ttl
-                entry["seen"] = now
-                entry["expires"] = now + QUEUE_TTL_S
-            view = self._device_view(device, dev, now, history=0)
+                entry.update(ttl_s=ttl, seen=now, expires=now + QUEUE_TTL_S,
+                             ids=list(board), own=sorted(board.own))
+                pos = dev["queue"].index(entry) + 1
+            view = self._device_view(key, dev, now, history=0)
         out: dict[str, Any] = {"granted": granted, "holder": holder, **view}
         if granted:
             lv = view["lease"]
-            out["message"] = (f"{holder} holds {device} until {lv['expires_at'][-5:]} "
+            out["message"] = (f"{holder} holds {key} until {lv['expires_at'][-5:]} "
                               f"(in {_mins(lv['expires_in_s'])}); every board op renews it")
         else:
-            pos = next(q["position"] for q in view["queue"] if q["holder"] == holder)
             out["position"] = pos
             if view["lease"] is not None:
-                out["message"] = (self._busy_message(device, dev["lease"], now)
+                out["message"] = (self._busy_message(key, dev["lease"], now)
                                   + f"; you are #{pos} in the queue")
             else:
                 r = view["reserved_for"]
-                out["message"] = (f"{device} is free but held for {r['holder']} (first in the "
+                out["message"] = (f"{key} is free but held for {r['holder']} (first in the "
                                   f"queue) until {r['until_at'][-5:]}; you are #{pos}")
         return out
 
-    def renew(self, device: str, holder: str, ttl_s: float | None = None) -> dict:
+    def renew(self, device: str | Sequence[str], holder: str, ttl_s: float | None = None) -> dict:
         """Push the expiry of ``holder``'s lease out to now + ttl."""
-        device = _text(device, "device")
+        board = _board(device)
         holder = _text(holder, "holder")
         with self._txn() as (data, now, dirty):
-            dev = self._dev(data, device)
-            lease = dev["lease"]
-            if lease is None or lease["holder"] != holder:
-                self._refuse(device, dev, holder, now, op="bench.renew")
-            self._touch(lease, now, _ttl(ttl_s) if ttl_s is not None else float(lease["ttl_s"]))
+            held = self._held(data, board, holder)
+            if not held:
+                self._refuse_no_lease(data, board, holder, now, op="bench.renew")
+            for k in held:
+                lease = data["devices"][k]["lease"]
+                self._touch(lease, now, _ttl(ttl_s) if ttl_s is not None
+                            else float(lease["ttl_s"]))
             dirty[0] = True
-            return {"renewed": True, **self._device_view(device, dev, now, history=0)}
+            return {"renewed": True,
+                    **self._device_view(held[0], self._dev(data, held[0]), now, history=0)}
 
-    def release(self, device: str, holder: str, firmware_left: str | None = None,
+    def release(self, device: str | Sequence[str], holder: str, firmware_left: str | None = None,
                 *, force: bool = False) -> dict:
         """Give the board back. ``firmware_left`` says what is on it now.
 
         A queued holder that releases leaves the queue. ``force`` releases
-        somebody else's lease (a session that died holding it); logged.
+        somebody else's lease (a session that died holding it), one per call; logged.
         """
-        device = _text(device, "device")
+        board = _board(device)
         holder = _text(holder, "holder")
         fw = _text(firmware_left, "firmware_left", required=False) or None
         with self._txn() as (data, now, dirty):
-            dev = self._dev(data, device)
-            lease = dev["lease"]
-            if lease is not None and (lease["holder"] == holder or force):
+            ending = self._held(data, board, holder)
+            if not ending and force:
+                # Not one that is only in the way: that board may be another.
+                leases = {k: data["devices"][k]["lease"]
+                          for k in self._rivals(data, board, holder, now)}
+                ending = [k for k, lease in leases.items() if lease is not None
+                          and board.is_board(_named_by(lease, k))][:1]
+            for k in ending:
+                dev = self._dev(data, k)
+                lease = dev["lease"]
                 kind = "released" if lease["holder"] == holder else "forced-release"
                 entry = {"kind": kind, "holder": lease["holder"],
                          "purpose": lease.get("purpose", ""), "since": lease["since"],
                          "until": now, "firmware_left": fw}
                 if kind == "forced-release":
                     entry["by"] = holder
-                    self._log(f"bench: {holder} force-released {device} from {lease['holder']}")
+                    self._log(f"bench: {holder} force-released {k} from {lease['holder']}")
                 self._history(dev, entry)
                 dev["firmware"] = {"desc": fw, "by": holder, "at": now}
                 if fw is None:
                     dev["firmware"]["note"] = "released without saying: unknown"
                 self._vacate(dev, now)
-                dirty[0] = True
-                released = True
-            elif any(q["holder"] == holder for q in dev["queue"]):
-                dev["queue"] = [q for q in dev["queue"] if q["holder"] != holder]
-                dirty[0] = True
-                released = False
-            else:
-                if lease is None:
-                    raise HilError(BAD_ARGS, f"{holder} holds no lease on {device} and is not "
-                                             "queued for it", hint="bench.status shows who is",
-                                   device=device)
-                self._refuse(device, dev, holder, now, op="bench.release",
-                             hint="force=true releases a lease whose holder is gone (logged)")
-            view = self._device_view(device, dev, now, history=1)
+            released = bool(ending)
+            keys = ending or self._leave_queues(data, board, holder)
+            if not keys:
+                self._refuse_no_lease(data, board, holder, now, op="bench.release",
+                                      hint="force=true releases a lease whose holder is gone "
+                                           "(logged)")
+            dirty[0] = True
+            view = self._device_view(keys[0], self._dev(data, keys[0]), now, history=1)
         return {"released": released, "left_queue": not released, **view}
 
-    def check(self, device: str, holder: str | None, op: str, *, force: bool = False) -> dict:
+    def check(self, device: str | Sequence[str], holder: str | None, op: str, *,
+              force: bool = False) -> dict:
         """May ``holder`` touch ``device`` now? Raises BENCH_BUSY when not.
 
         Free board: yes (nothing is claimed, nobody is waiting for it). The
         holder: yes, and the lease is renewed. ``force``: yes, logged.
         """
-        device = _text(device, "device")
+        board = _board(device)
         holder = (holder or "").strip() or None
         if self.mode == "off":
-            return {"allowed": True, "device": device, "mode": "off"}
+            return {"allowed": True, "device": board[0], "mode": "off"}
         with self._txn() as (data, now, dirty):
-            dev = data["devices"].get(device)
-            if dev is None:
-                return {"allowed": True, "device": device, "lease": None}
-            dev = self._dev(data, device)
-            lease = dev["lease"]
-            if lease is not None and holder is not None and lease["holder"] == holder:
-                if self._touch(lease, now):
-                    dirty[0] = True
-                return {"allowed": True, "device": device, "lease": self._lease_view(lease, now)}
-            reserved = self._reserved_for(dev, now)
-            blocked = lease is not None or (reserved is not None and reserved[0] != holder)
-            if not blocked:
-                return {"allowed": True, "device": device,
-                        "lease": self._lease_view(lease, now)}
+            out: dict[str, Any] = {"allowed": True, "device": board[0], "lease": None}
+            rivals = self._rivals(data, board, holder, now)
+            if not rivals:
+                if holder is not None:
+                    dirty[0] |= self._touch_all(data, board, holder, now)
+                    held = self._held(data, board, holder)
+                    if held:
+                        out["lease"] = self._lease_view(data["devices"][held[0]]["lease"], now)
+                return out
+            first = self._dev(data, rivals[0])
+            out["lease"] = self._lease_view(first["lease"], now)
             if force:
-                over = lease["holder"] if lease is not None else reserved[0]  # type: ignore[index]
-                self._history(dev, {"kind": "force", "holder": holder or "?", "over": over,
-                                    "op": op, "at": now})
-                self._log(f"bench: {holder or 'an anonymous caller'} forced {op} on {device} "
-                          f"held by {over}")
+                for k in rivals:
+                    dev = self._dev(data, k)
+                    over = (dev["lease"]["holder"] if dev["lease"] is not None
+                            else self._reserved_for(dev, now)[0])  # type: ignore[index]
+                    self._history(dev, {"kind": "force", "holder": holder or "?", "over": over,
+                                        "op": op, "at": now})
+                    self._log(f"bench: {holder or 'an anonymous caller'} forced {op} on "
+                              f"{board[0]} held by {over}")
                 dirty[0] = True
-                return {"allowed": True, "forced": True, "device": device,
-                        "lease": self._lease_view(lease, now)}
+                return {**out, "forced": True}
             if self.mode == "warn":
                 try:
-                    self._refuse(device, dev, holder, now, op=op)
+                    self._refuse(rivals[0], first, holder, now, op=op)
                 except HilError as e:
                     self._log(f"bench (warn only): {e.message}")
-                    return {"allowed": True, "device": device, "warning": e.message,
-                            "lease": self._lease_view(lease, now)}
-            self._refuse(device, dev, holder, now, op=op)
+                    return {**out, "warning": e.message}
+            self._refuse(rivals[0], first, holder, now, op=op)
         raise AssertionError("unreachable")  # pragma: no cover
 
     def check_all(self, holder: str | None, op: str, *, force: bool = False) -> dict:
@@ -517,22 +599,51 @@ class Bench:
         results = [self.check(d, holder, op, force=force) for d in devices]
         return {"allowed": True, "devices": results}
 
-    def touch(self, device: str, holder: str | None) -> None:
+    def _touch_all(self, data: dict, board: BoardIds, holder: str, now: float) -> bool:
+        """Renew every lease ``holder`` has under any id of ``board``."""
+        changed = False
+        for k, dev in data["devices"].items():
+            lease = dev.get("lease")
+            if (lease is not None and lease["holder"] == holder
+                    and not set(board).isdisjoint(_named_by(lease, k))):
+                changed |= self._touch(lease, now)
+        return changed
+
+    def touch(self, device: str | Sequence[str], holder: str | None) -> None:
         """Renew ``holder``'s lease if it has one; otherwise nothing. Never raises."""
         if not holder:
             return
+        board = _board(device)
         try:
             with self._txn() as (data, now, dirty):
-                dev = data["devices"].get(device)
-                lease = None if dev is None else dev.get("lease")
-                if lease is not None and lease["holder"] == holder and self._touch(lease, now):
-                    dirty[0] = True
+                dirty[0] |= self._touch_all(data, board, holder, now)
         except OSError as e:
-            self._log(f"bench: renewing {holder} on {device}: {e}")
+            self._log(f"bench: renewing {holder} on {board[0]}: {e}")
+
+    def lease_on(self, device: str | Sequence[str], holder: str) -> dict | None:
+        """The lease that decides whether ``holder`` may use the board: the one in
+        its way, else its own, else None."""
+        board = _board(device)
+        with self._txn() as (data, now, _dirty):
+            for k in [*self._rivals(data, board, holder, now), *self._held(data, board, holder)]:
+                lease = data["devices"][k].get("lease")
+                if lease is not None:
+                    return self._lease_view(lease, now)
+        return None
 
     def status(self, device: str | None = None, history: int = 10) -> dict:
         with self._txn() as (data, now, _dirty):
-            names = [device] if device is not None else sorted(data["devices"])
+            if device is None:
+                names = sorted(data["devices"])
+            else:
+                # Leased under another of its ids: that entry comes first.
+                names = [k for k, dev in sorted(data["devices"].items()) if k != device
+                         and dev.get("lease") and device in _named_by(dev["lease"], k)]
+                own = data["devices"].get(device)
+                if own is not None and own.get("lease"):
+                    names.insert(0, device)
+                elif own is not None or not names:
+                    names.append(device)
             # _dev() may add an empty entry for an unknown device; nothing is written back.
             devices = [self._device_view(n, self._dev(data, n), now, history) for n in names]
         return {"now": now, "now_at": _hhmm(now), "path": str(self.path), "devices": devices}
@@ -542,6 +653,17 @@ class Bench:
             return sorted(data["devices"])
 
     # ----------------------------------------------------------------- errors
+
+    def _refuse_no_lease(self, data: dict, board: BoardIds, holder: str, now: float, *,
+                         op: str, hint: str | None = None) -> None:
+        for k in self._rivals(data, board, holder, now):
+            if data["devices"][k].get("lease") is not None:
+                self._refuse(k, data["devices"][k], holder, now, op=op, hint=hint)
+        others = [k for k, dev in sorted(data["devices"].items())
+                  if (dev.get("lease") or {}).get("holder") == holder]
+        raise HilError(BAD_ARGS, f"{holder} holds no lease on {board[0]} and is not queued for it",
+                       hint=(f"it holds {', '.join(others)}" if others
+                             else "bench.status shows who is"), device=board[0])
 
     def _refuse(self, device: str, dev: dict, holder: str | None, now: float, *, op: str,
                 hint: str | None = None) -> None:

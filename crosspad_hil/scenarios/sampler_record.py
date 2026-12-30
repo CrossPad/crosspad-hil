@@ -77,6 +77,11 @@ MAX_LIVE_S = 900.0           # capture.MAX_CAPTURE_S; a live take without a dura
 # The pad→note map a kit has not redefined (PadManager's default, note 36 + pad).
 BLE_BASE_NOTE = 36
 
+# A six-hit step or one pad's share of a take is too few hits for --min-audible:
+# one onset the detector missed would fail it. Such a group fails when it loses
+# more than one hit and less than this share of it is heard.
+FEW_HITS_AUDIBLE = 0.7
+
 # HilError codes that mean the bench is wrong rather than the firmware: the old
 # script's die() paths, which all exited 2. A capture stream that will not open
 # and a UAC2 endpoint that never appears are bench problems too.
@@ -127,9 +132,9 @@ class Params:
     fail_rate: float = field(
         default=16.0, metadata={"help": "only steps at or below this rate must pass"})
     min_hits: int = field(
-        default=10, metadata={"help": "a step with fewer hits than this is not judged on its "
-                                      "own: such steps are pooled, with all the others when "
-                                      "the pool is still this small"})
+        default=10, metadata={"help": "a step with fewer hits than this may lose one of them; "
+                                      "--min-audible is asked of all such steps together, and "
+                                      "of the whole take when that is still this few"})
     keep_audio_mode: bool = field(
         default=False, metadata={"help": "stay in the USB audio profile when done"})
     exclusive_card: bool = field(
@@ -560,9 +565,13 @@ class SamplerRecordScenario:
                 judged.append((record, step))
         total_audible = sum(r["audible"] for r in data["steps"])
 
+        def few_and_lost(got: int, n: int) -> bool:
+            return n - got > 1 and got / n < min(FEW_HITS_AUDIBLE, p.min_audible)
+
         # Six hits at 0.9 would allow the detector no miss at all.
         failed = [s["rate"] for r, s in judged
-                  if s["n"] >= p.min_hits and r["ratio"] < p.min_audible]
+                  if (r["ratio"] < p.min_audible if s["n"] >= p.min_hits
+                      else few_and_lost(r["audible"], s["n"]))]
         pool = [(r, s) for r, s in judged if s["n"] < p.min_hits]
         if pool:
             if sum(s["n"] for _, s in pool) < p.min_hits:
@@ -572,12 +581,19 @@ class SamplerRecordScenario:
                 failed += [s["rate"] for r, s in pool if r["audible"] < s["n"]]
         data["failed_rates"] = sorted(set(failed))
 
-        # A pad that never sounds is a fault however few of the hits were its.
-        heard: dict[int, list[bool]] = {}
-        for _, step in judged:
-            for i, pad in zip(step["indices"], step["pads"], strict=True):
-                heard.setdefault(pad, []).append(i not in missed)
-        silent = sorted(pad for pad, h in heard.items() if len(h) > 1 and not any(h))
+        # One pad of sixteen losing every hit leaves each step above 0.9.
+        def by_pad(some: list[dict]) -> dict[int, list[bool]]:
+            heard: dict[int, list[bool]] = {}
+            for step in some:
+                for i, pad in zip(step["indices"], step["pads"], strict=True):
+                    heard.setdefault(pad, []).append(i not in missed)
+            return heard
+
+        pads = by_pad([s for _, s in judged])
+        anywhere = by_pad(steps)
+        silent = [pad for pad in sorted(pads) if not any(anywhere[pad])]
+        weak = [f"{pad} ({sum(h)} of {len(h)} heard)" for pad, h in sorted(pads.items())
+                if pad not in silent and few_and_lost(sum(h), len(h))]
 
         ctx.log("   rate   injected  audible   ratio")
         for record, step in zip(data["steps"], steps, strict=True):
@@ -588,9 +604,12 @@ class SamplerRecordScenario:
         if total_audible == 0:
             data["failures"].append(
                 "nothing audible at all — wrong capture route, or no kit loaded")
-        elif silent:
+            return
+        if silent:
             data["failures"].append(
                 "pad(s) never audible: " + ", ".join(str(pad) for pad in silent))
+        if weak:
+            data["failures"].append("pad(s) losing hits: " + ", ".join(weak))
 
     def _read_counters(self, ctx: Context, data: dict[str, Any]) -> None:
         """What the device made of the hits, read once CDC is back.

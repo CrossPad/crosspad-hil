@@ -38,6 +38,13 @@ checks nothing; claims, releases and the queue work the same in every mode. The 
 `bench.check` is for tools that touch the board outside the daemon (idf.py, an
 ST-Link).
 
+A board's id depends on what else is plugged in, so a claim records every id the
+board answers to and an op is checked against all of them. When a console cannot
+be told to belong to one board, a claim on a board keeps other sessions off that
+console too, and a claim on the console keeps them off every board it may belong
+to; two boards can still be held by two sessions, or claimed one after the other
+by one session, and `release` ends the lease on the board it names only.
+
 The state is one JSON file every process shares —
 `$XDG_STATE_HOME/crosspad-hil/bench.json` (`~/.local/state/...`), or
 `$CROSSPAD_HIL_BENCH` — read and rewritten under an exclusive lock. With

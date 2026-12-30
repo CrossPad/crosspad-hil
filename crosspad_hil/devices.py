@@ -26,7 +26,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 
@@ -37,6 +37,7 @@ from crosspad_hil.errors import AMBIGUOUS_DEVICE, NO_DEVICE, HilError
 ESP_VID = 0x303A                       # hil_smoke.py ESPRESSIF_VID
 ESP_CDC_PIDS = {0x3456, 0x4001}        # requestBootloader.py ESPRESSIF_NORMAL_PIDS
 ESP_BOOT_PIDS = {0x1001, 0x0009}       # requestBootloader.py ESPRESSIF_BOOTLOADER_PIDS
+ESP_STOCK_SERIAL = "123456"            # what an ESP image without a serial of its own reports
 STM_VID = 0x0483                       # hil_smoke.py STM_BRIDGE_VID
 STM_PID = 0x5740                       # hil_smoke.py STM_BRIDGE_PID
 
@@ -110,6 +111,29 @@ class Ports:
         return out
 
 
+class BoardIds(tuple[str, ...]):
+    """The ids a bench lease on one board is matched by, the board's name first.
+
+    ``own`` are those only this board can report. The others may be a second
+    board's: a console nobody could pair, a serial number several boards share.
+    """
+
+    own: frozenset[str]
+
+    def __new__(cls, ids: Iterable[str], own: Iterable[str] | None = None) -> BoardIds:
+        self = super().__new__(cls, ids)
+        self.own = frozenset(self if own is None else own)
+        return self
+
+    def may_be(self, other: BoardIds) -> bool:
+        """The two may name one board. Two ESPs that could both be the owner of
+        one console are still two boards."""
+        return not (self.own.isdisjoint(other) and other.own.isdisjoint(self))
+
+    def is_board(self, other: BoardIds) -> bool:
+        return not self.own.isdisjoint(other.own)
+
+
 @dataclass
 class Device:
     id: str
@@ -127,9 +151,12 @@ class Device:
     # STM console when one is paired, and which one that is depends on what else
     # is plugged in.
     aliases: list[str] = field(default_factory=list)
+    # The aliases that may be another board's (``BoardIds``).
+    shared_aliases: list[str] = field(default_factory=list)
 
-    def lease_ids(self) -> list[str]:
-        return [self.id, *self.aliases]
+    def lease_ids(self) -> BoardIds:
+        ids = [self.id, *self.aliases]
+        return BoardIds(ids, own=set(ids) - set(self.shared_aliases))
 
     def to_dict(self) -> dict:
         ports = {
@@ -792,6 +819,7 @@ def discover(backends: Backends | None = None) -> list[Device]:
 
     devices: list[Device] = []
     named: list[SerialPortInfo | None] = []     # the port each id is made from
+    owned: list[set[str]] = []                  # the ids of each one's own ports
     for g in groups:
         ports = Ports(
             cdc=g.esp if g.esp is not None and is_esp_cdc(g.esp) else None,
@@ -823,18 +851,28 @@ def discover(backends: Backends | None = None) -> list[Device]:
                               note=g.note))
         # From every port the board shows, whatever else is plugged in: the same
         # set with one board attached as with two.
+        own_ids: set[str] = set()
         for p in (g.esp, g.stm, *g.candidates):
-            if p is not None:
-                devices[-1].aliases += [device_id_for(p.serial, p.path), _located_id(p)]
+            if p is None:
+                continue
+            by_serial = device_id_for(p.serial, p.path)
+            devices[-1].aliases += [by_serial, _located_id(p)]
+            if p is g.esp or p is g.stm:
+                own_ids.add(_located_id(p))
+                if p.serial != ESP_STOCK_SERIAL:
+                    own_ids.add(by_serial)
+        owned.append(own_ids)
         named.append(g.stm or g.esp)
-    # Ids must name one board: stock ESP images all report the serial "123456".
+    # Ids must name one board: stock ESP images all report one serial.
     ids = [d.id for d in devices]
     for d, port in zip(devices, named, strict=True):
         if ids.count(d.id) > 1 and port is not None:
             d.aliases.append(d.id)
             d.id = _located_id(port)
-    for d in devices:
+    for d, own_ids in zip(devices, owned, strict=True):
         d.aliases = sorted(set(d.aliases) - {d.id})
+        d.shared_aliases = [i for i in d.aliases
+                            if i not in own_ids or sum(i in o for o in owned) > 1]
     if sum(d.has_esp_side() for d in devices) > 1:
         for d in devices:
             d.shared_host = True
