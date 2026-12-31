@@ -498,3 +498,64 @@ def test_midi_hub_versions_prints_the_last_reading(lock_dir, monkeypatch):
     path.write_text("{not json")
     deps, out, _, _ = _deps([])
     assert cli.main(["midi", "hub", "versions"], deps=deps) == 2
+
+
+def test_a_second_board_does_not_open_a_claimed_one(tmp_path) -> None:
+    from crosspad_hil.bench import Bench
+
+    def ports(*extra):
+        return [SerialPortInfo(path=CDC, vid=0x303A, pid=0x3456, serial="AA",
+                               product="CrossPad", location="1-2:1.0"),
+                SerialPortInfo(path=CON, vid=0x0483, pid=0x5740, serial="STMA",
+                               product="CrossPad MIDI+Serial", location="1-3:1.0"), *extra]
+
+    listing = ports()
+    err = io.StringIO()
+    deps = cli.CliDeps(backends=Backends(list_serial=lambda: list(listing), list_midi=lambda: [],
+                                         list_audio=lambda: []),
+                       serial_factory=lambda *a, **k: FakeSerial([]), stdout=io.StringIO(),
+                       stderr=err, sleep=lambda s: None, bench=Bench(tmp_path / "bench.json"))
+    assert cli.main(["bench", "claim", "x", "--holder", "first"], deps=deps) == 0
+    listing[:] = ports(SerialPortInfo(path="/dev/ttyACM2", vid=0x303A, pid=0x3456, serial="BB",
+                                      product="CrossPad", location="1-4:1.0"))
+    assert cli.main(["-d", CDC, "cdc", "APP_LIST", "--holder", "second"], deps=deps) == 2
+    assert "BENCH_BUSY" in err.getvalue()
+
+
+def test_a_claim_on_each_of_two_boards_refuses_another_session_on_both(tmp_path) -> None:
+    """The CLI and the daemon, with a console that may belong to either board."""
+    from crosspad_hil import serve
+    from crosspad_hil.bench import Bench
+
+    second = "/dev/ttyACM2"
+    ports = [SerialPortInfo(path=CDC, vid=0x303A, pid=0x3456, serial="AA",
+                            product="CrossPad", location="1-2:1.0"),
+             SerialPortInfo(path=CON, vid=0x0483, pid=0x5740, serial="STMA",
+                            product="CrossPad MIDI+Serial", location="1-3:1.0"),
+             SerialPortInfo(path=second, vid=0x303A, pid=0x3456, serial="BB",
+                            product="CrossPad", location="1-4:1.0")]
+    host = Backends(list_serial=lambda: list(ports), list_midi=lambda: [], list_audio=lambda: [])
+    bench, opened = Bench(tmp_path / "bench.json"), []
+
+    def factory(path, **_):
+        opened.append(path)
+        return FakeSerial([("APP_LIST", "APPS: Sampler running=-")])
+
+    deps = cli.CliDeps(backends=host, serial_factory=factory, stdout=io.StringIO(),
+                       stderr=io.StringIO(), sleep=lambda s: None, bench=bench)
+    daemon = serve.Daemon(io.StringIO(), io.StringIO(), backends=host, serial_factory=factory,
+                          bench=bench)
+
+    def refused(path) -> bool:
+        by_cli = cli.main(["-d", path, "cdc", "APP_LIST", "--holder", "second"], deps=deps) == 2
+        r = daemon.handle({"id": 1, "op": "cdc.transact",
+                           "args": {"device": path, "cmd": "APP_LIST", "holder": "second"}})
+        assert by_cli == (not r["ok"])
+        return by_cli
+
+    for path in (CDC, second):
+        assert cli.main(["-d", path, "bench", "claim", "x", "--holder", "first"], deps=deps) == 0
+    assert refused(CDC) and refused(second) and not opened
+    assert cli.main(["-d", second, "bench", "release", "x", "--holder", "first"], deps=deps) == 0
+    assert refused(CDC) and not opened
+    assert not refused(second) and set(opened) == {second}

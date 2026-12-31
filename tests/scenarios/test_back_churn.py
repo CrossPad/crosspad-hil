@@ -9,7 +9,8 @@ from crosspad_hil.scenarios import back_churn
 
 @pytest.mark.parametrize("label", ["16 LEVELS", "16 LEVELS: PAD 6", "Full level",
                                    "USB audio", "Bluetooth", "Delete",
-                                   "\uf067 NEW", "+ NEW KIT", "+ NEW DRUMS", "SYNC"])
+                                   "\uf067 NEW", "+ NEW KIT", "+ NEW DRUMS", "SYNC",
+                                   "\uf04b FL Studio", "\uf04b Ableton Live", "\uf04b REAPER"])
 def test_deny_skips_buttons_that_leave_state_behind(label: str) -> None:
     assert back_churn.DENY.search(label)
 

@@ -128,7 +128,7 @@ def test_for_run_takes_the_device_and_holder_of_the_scenario() -> None:
     from types import SimpleNamespace
 
     said: list[str] = []
-    ctx = SimpleNamespace(log=said.append, holder=ME, device=SimpleNamespace(id=DEV))
+    ctx = SimpleNamespace(log=said.append, holder=ME, device=SimpleNamespace(lease_ids=lambda: [DEV]))
     data: dict = {}
     sd = Systemd(active=True)
     with card_hold.for_run(ctx, data, expected_s=40, run=sd, sleep=lambda s: None) as hold:

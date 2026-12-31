@@ -9,7 +9,14 @@ import pytest
 from crosspad_hil import cdc as cdc_mod
 from crosspad_hil.cdc import CdcLink
 from crosspad_hil.devices import Device, Ports, SerialPortInfo, UsbMode
-from crosspad_hil.errors import NO_CDC_IN_AUDIO_MODE, NO_DEVICE, PORT_BUSY, UNKNOWN_VERB, HilError
+from crosspad_hil.errors import (
+    AMBIGUOUS_DEVICE,
+    NO_CDC_IN_AUDIO_MODE,
+    NO_DEVICE,
+    PORT_BUSY,
+    UNKNOWN_VERB,
+    HilError,
+)
 from crosspad_hil.hub_core import BOARD_CACHE_S, CDC_IDLE_S, HubCore
 from tests.fakes import FakeSerial
 from tests.test_cdc import CDC_KNOWLEDGE, KITSTATUS
@@ -54,7 +61,7 @@ def env(monkeypatch):
     monkeypatch.setattr(cdc_mod, "OPEN_SETTLE_S", 0)
     state = {"dev": _dev(), "opened": [], "serials": [], "companion": [], "found": 0}
 
-    def find_board():
+    def find_board(device=None):
         state["found"] += 1
         return state["dev"]
 
@@ -252,3 +259,40 @@ def test_a_verb_queued_behind_the_port_cannot_reopen_it_after_an_exclusive_op(en
     g.join(2)
     assert seen["poll"] == PORT_BUSY
     assert core._link is None
+
+
+def test_a_request_naming_a_board_is_served_by_that_board(env):
+    core, state, _clock = env
+    two = {"AB": _dev("/dev/fake-acm0"), "CD": _dev("/dev/fake-acm2")}
+
+    def find_board(device=None):
+        if device is None:
+            raise HilError(AMBIGUOUS_DEVICE, "2 CrossPads connected; pick one")
+        return two[device]
+
+    core._find_board = find_board
+    s = S(1)
+    core.connect(s)
+    for name in ("AB", "CD"):
+        core.handle(s, {"op": "transact", "args": {"cmd": "KIT_STATUS", "device": name}})
+    assert [link.port for link in state["opened"]] == ["/dev/fake-acm0", "/dev/fake-acm2"]
+    with pytest.raises(HilError) as e:
+        core.handle(s, {"op": "transact", "args": {"cmd": "KIT_STATUS"}})
+    assert e.value.code == AMBIGUOUS_DEVICE
+    assert core.handle(s, {"op": "status"})["board"] is None
+
+
+def test_the_hub_midi_port_is_not_used_for_one_of_two_boards(env):
+    core, state, _clock = env
+
+    def find_board(device=None):
+        if device is None:
+            raise HilError(AMBIGUOUS_DEVICE, "2 CrossPads connected; pick one")
+        return _dev(None, UsbMode.AUDIO)
+
+    core._find_board = find_board
+    s = S(1)
+    core.connect(s)
+    with pytest.raises(HilError) as e:
+        core.handle(s, {"op": "transact", "args": {"cmd": "KIT_STATUS", "device": "AB"}})
+    assert e.value.code == NO_CDC_IN_AUDIO_MODE and not state["companion"]

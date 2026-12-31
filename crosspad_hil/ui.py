@@ -78,6 +78,11 @@ class Node:
         return _matches(self.text, text, contains)
 
 
+#: What the home map's cell of the Sampler says: "Perform" since crosspad-gui
+#: 2.29, "Sampler" before. The app is registered as "Sampler" in both.
+PLAY_LABELS = ("Perform", "Sampler")
+
+
 @dataclass(frozen=True)
 class Screen:
     running: str
@@ -120,6 +125,12 @@ class Screen:
         else:
             hits = [n for n in self.nodes if n.says(text, contains=contains)]
         return min(hits, key=lambda n: n.w * n.h) if hits else None
+
+    def home_play_label(self) -> str | None:
+        """On the home map: what its cell of the Sampler says. None on any other screen."""
+        if self.running != "-" or not self.find("Kits"):
+            return None
+        return next((t for t in PLAY_LABELS if self.find(t)), None)
 
     def spot(self, control: Node, text: str, contains: bool = False) -> tuple[int, int]:
         """Where to put the finger for @p text on @p control: its own text means its

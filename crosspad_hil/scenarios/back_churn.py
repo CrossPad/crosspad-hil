@@ -85,7 +85,11 @@ DENY = re.compile(
     r"\bnew\b|"
     # Arrange's SYNC is a toggle saved into the open song's song.json: two bench
     # runs flipped Song 18's "sync" false -> true -> false (one per run).
-    r"\bsync\b)"
+    r"\bsync\b|"
+    # DAW Control's launch buttons (a play symbol and the program's name): a press
+    # has the MIDI hub start the program on this computer, in front of whoever
+    # works on it. Seen on 2026-12-30, FL Studio opened by two bench runs.
+    r"\uf04b (fl studio|ableton|reaper|bitwig|cubase))"
 )
 
 # Labels that go *up* a level: pressing one is not a descent, and pressing it

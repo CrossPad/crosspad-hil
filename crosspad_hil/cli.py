@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import __version__, hub_link, verbs
+from . import __version__, hub_link, lease_ids, verbs
 from . import ble as ble_host
 from . import capture as cap_mod
 from . import diagnose as diag
@@ -120,13 +120,13 @@ def _holder(ns: argparse.Namespace) -> str | None:
 def _resolve(deps: CliDeps, ns: argparse.Namespace) -> Device:
     """The board a command is about to touch, after checking the bench lease."""
     dev = select(discover(deps.backends), getattr(ns, "device", None))
-    deps.lease().check(dev.id, _holder(ns), f"cli:{ns.command}",
-                       force=bool(getattr(ns, "bench_force", False)))
+    lease_ids.check(deps.lease(), dev.lease_ids(), _holder(ns), f"cli:{ns.command}",
+                    force=bool(getattr(ns, "bench_force", False)))
     return dev
 
 
 @contextmanager
-def _keep_lease(deps: CliDeps, ns: argparse.Namespace, device_id: str,
+def _keep_lease(deps: CliDeps, ns: argparse.Namespace, ids: list[str],
                 every_s: float = 60.0) -> Iterator[None]:
     """Renew the caller's lease while a long command (a scenario) runs."""
     holder = _holder(ns)
@@ -137,7 +137,7 @@ def _keep_lease(deps: CliDeps, ns: argparse.Namespace, device_id: str,
 
     def loop() -> None:
         while not stop.wait(every_s):
-            deps.lease().touch(device_id, holder)
+            lease_ids.touch(deps.lease(), ids, holder)
 
     t = threading.Thread(target=loop, name="bench-keepalive", daemon=True)
     t.start()
@@ -162,7 +162,8 @@ def _console(deps: CliDeps, dev: Device, *, reset: bool = False,
              log_path: Path | None = None) -> Iterator[Console]:
     if dev.ports.console is None:
         raise HilError(NO_DEVICE, f"{dev.id} has no STM32 bridge VCP (0x0483:0x5740)",
-                       hint="the console comes off the STM bridge, not the ESP CDC", device=dev.id)
+                       hint=dev.note or "the console comes off the STM bridge, not the ESP CDC",
+                       device=dev.id)
     con = Console(dev.ports.console.path, log_path=log_path, serial_factory=deps.serial_factory)
     con.open(reset=reset)
     try:
@@ -210,6 +211,7 @@ def render_devices(devices: list[dict]) -> str:
 
         rows.append(f"{d['id']:<9} {d['usb_mode']:<11} {path('cdc'):<16} {path('console'):<16} "
                     f"{path('esp_midi')} / {path('stm_midi')} / {path('uac2')}")
+    rows += sorted({f"note: {d['note']}" for d in devices if d.get("note")})
     return "\n".join(rows)
 
 
@@ -633,7 +635,7 @@ def cmd_padmix(deps: CliDeps, ns: argparse.Namespace) -> CmdResult:
     from . import padmix
 
     dev = _resolve(deps, ns)
-    with _keep_lease(deps, ns, dev.id), _cdc(deps, dev) as link:
+    with _keep_lease(deps, ns, dev.lease_ids()), _cdc(deps, dev) as link:
         r = padmix.run(link)
     saved = ", ".join(r["saved"]) or "nothing"
     text = f"saved: {saved}" + ("  (last kit NOT saved)" if r["unsaved"] else "")
@@ -1298,7 +1300,7 @@ def cmd_run(deps: CliDeps, ns: argparse.Namespace) -> CmdResult:
     dev = _resolve(deps, ns)
     workdir = Path(ns.logdir) / f"{name}_{time.strftime('%Y%m%d_%H%M%S')}"
     holder = _holder(ns)
-    with _keep_lease(deps, ns, dev.id):
+    with _keep_lease(deps, ns, dev.lease_ids()):
         report = deps.run_scenario_fn(name, params, device=dev, workdir=workdir,
                                       progress=CliProgress(deps.err(), ns.as_json),
                                       log=lambda m: deps.err().write(str(m) + "\n"),
@@ -1351,6 +1353,13 @@ def _bench_device(deps: CliDeps, ns: argparse.Namespace) -> str:
         return known[0]
 
 
+def _lease_ids(deps: CliDeps, device_id: str) -> list[str]:
+    try:
+        return lease_ids.ids_for(discover(deps.backends), device_id)
+    except (HilError, OSError):
+        return [device_id]
+
+
 def cmd_bench(deps: CliDeps, ns: argparse.Namespace) -> CmdResult:
     bench = deps.lease()
     sub = ns.bench_cmd
@@ -1358,7 +1367,7 @@ def cmd_bench(deps: CliDeps, ns: argparse.Namespace) -> CmdResult:
         device = getattr(ns, "device", None)
         if device and not device.startswith("dev_"):
             device = _bench_device(deps, ns)
-        status = bench.status(device, history=ns.history)
+        status = bench.status(_lease_ids(deps, device) if device else None, history=ns.history)
         if sub == "md" and ns.write:
             write_markdown(ns.write, status)
             return CmdResult({"written": ns.write, **status}, f"wrote {ns.write}")
@@ -1369,14 +1378,15 @@ def cmd_bench(deps: CliDeps, ns: argparse.Namespace) -> CmdResult:
                                  f"{HOLDER_ENV}", hint="the holder is your session's name")
     device = _bench_device(deps, ns)
     force = bool(getattr(ns, "bench_force", False))
+    ids = _lease_ids(deps, device)
     if sub == "claim":
-        r = bench.claim(device, holder, ns.purpose or "",
-                        None if ns.ttl is None else ns.ttl * 60.0, force=force)
+        r = lease_ids.claim(bench, ids, holder, ns.purpose or "",
+                            None if ns.ttl is None else ns.ttl * 60.0, force=force)
         return CmdResult(r, r["message"], 0 if r["granted"] else 1)
     if sub == "renew":
-        r = bench.renew(device, holder, None if ns.ttl is None else ns.ttl * 60.0)
+        r = lease_ids.renew(bench, ids, holder, None if ns.ttl is None else ns.ttl * 60.0)
         return CmdResult(r, f"{holder} holds {device} until {r['lease']['expires_at']}")
-    r = bench.release(device, holder, ns.firmware_left, force=force)
+    r = lease_ids.release(bench, ids, holder, ns.firmware_left, force=force)
     text = (f"{holder} released {device}" if r["released"]
             else f"{holder} left the queue for {device}")
     return CmdResult(r, text)

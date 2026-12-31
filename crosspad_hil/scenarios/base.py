@@ -132,7 +132,8 @@ class Context:
             raise HilError(
                 NO_DEVICE,
                 f"{self.device.id} has no STM VCP console port",
-                hint="the STM32 bridge (0x0483:0x5740) carries the ESP console; is it enumerated?",
+                hint=self.device.note
+                or "the STM32 bridge (0x0483:0x5740) carries the ESP console; is it enumerated?",
                 device=self.device.id,
             )
         self.workdir.mkdir(parents=True, exist_ok=True)

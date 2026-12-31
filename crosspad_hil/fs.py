@@ -37,6 +37,13 @@ ACK_TIMEOUT_S = 10.0
 # The device erases and rewrites a 1 MB partition, then reads it back to verify.
 ASSETS_FINAL_TIMEOUT_S = 60.0
 CONNECT_SETTLE_S = 0.5
+# After an FS_ERR in the middle of a payload the board drops what was still in
+# flight and reads commands again once the port has been quiet for 250 ms.
+FAIL_SETTLE_S = 0.3
+ALIVE_TIMEOUT_S = 1.0
+# Firmware without that stays in binary mode, storing whatever arrives, until
+# 15 s of silence: it then says "FS_ERR timeout" on its own.
+STALL_WAIT_S = 17.0
 
 
 def _readline(ser: Any) -> str:
@@ -67,6 +74,30 @@ def _open_cdc(device: Device, set_mode_fn: Callable[..., Device],
     return ser
 
 
+def _settle_refused(ser: Any, sleep: Callable[[float], None],
+                    clock: Callable[[], float]) -> None:
+    """Leave the board reading commands after a file it refused part-way."""
+    sleep(FAIL_SETTLE_S)
+    ser.timeout = ALIVE_TIMEOUT_S
+    ser.write(b"FS_ROOTS\n")
+    answered = False
+    deadline = clock() + ALIVE_TIMEOUT_S
+    while clock() < deadline:
+        line = _readline(ser)
+        if not line or line == "FS_END":
+            break
+        if line.startswith("FS_ROOTS:"):
+            answered = True
+    if answered:
+        return
+    ser.timeout = STALL_WAIT_S
+    deadline = clock() + STALL_WAIT_S
+    while clock() < deadline:
+        line = _readline(ser)
+        if not line or line.startswith("FS_ERR"):
+            return
+
+
 def _expect(ser: Any, want: str, err_prefixes: tuple[str, ...]) -> str:
     line = _readline(ser)
     if line.startswith(err_prefixes):
@@ -79,7 +110,7 @@ def _expect(ser: Any, want: str, err_prefixes: tuple[str, ...]) -> str:
 def _send_payload(ser: Any, data: bytes, *, ok_prefix: str, err_prefixes: tuple[str, ...],
                   progress: Callable[[int, int], None] | None,
                   deadline: float, clock: Callable[[], float],
-                  final_timeout_s: float) -> str:
+                  final_timeout_s: float, sleep: Callable[[float], None]) -> str:
     """Chunked write with an ``OK n/total`` per chunk, terminated by ``ok_prefix``."""
     total = len(data)
     sent = acked = reported = 0
@@ -103,6 +134,8 @@ def _send_payload(ser: Any, data: bytes, *, ok_prefix: str, err_prefixes: tuple[
         elif line.startswith(ok_prefix):
             return line
         elif line.startswith(err_prefixes):
+            if line.startswith("FS_ERR") and sent < total:
+                _settle_refused(ser, sleep, clock)
             raise _fail(ser, f"device reported {line}", reply=line,
                         sent=sent, total=total)
         # anything else is log noise on the same pipe: keep reading
@@ -144,7 +177,7 @@ def assets_flash(device: Device, image: Path, *, force: bool = False,
     _expect(ser, "ASSETS_READY", ("ASSETS_ERROR", "ERR"))
     _send_payload(ser, payload, ok_prefix="ASSETS_OK", err_prefixes=("ASSETS_ERROR", "ERR"),
                   progress=progress, deadline=t0 + timeout_s, clock=clock,
-                  final_timeout_s=ASSETS_FINAL_TIMEOUT_S)
+                  final_timeout_s=ASSETS_FINAL_TIMEOUT_S, sleep=sleep)
     elapsed = max(clock() - t0, 1e-6)
     try:
         ser.close()
@@ -172,7 +205,7 @@ def push(device: Device, local: Path, remote: str, *,
     _expect(ser, "FS_READY", ("FS_ERR", "ERR"))
     reply = _send_payload(ser, payload, ok_prefix="FS_OK", err_prefixes=("FS_ERR", "ERR"),
                           progress=progress, deadline=t0 + timeout_s, clock=clock,
-                          final_timeout_s=ACK_TIMEOUT_S)
+                          final_timeout_s=ACK_TIMEOUT_S, sleep=sleep)
     elapsed = max(clock() - t0, 1e-6)
     try:
         ser.close()

@@ -319,7 +319,7 @@ class _Run:
         """Power clicks back to the home map, saving the kit when the Sampler asks."""
         for _ in range(8):
             sc = self.ui.screen()
-            if sc.running == "-" and sc.find("Kits") and sc.find("Sampler"):
+            if sc.home_play_label():
                 return
             if sc.find("Unsaved changes", interactive=False) and sc.find("Save"):
                 self.ui.tap("Save")
@@ -434,7 +434,8 @@ class _Run:
         st = self.until(lambda: verbs.kit_status(self.link),
                         lambda r: r["name"] == self.p.kit and not r["loading"])
         if self.ui.screen().running != "Sampler":
-            self.open("Sampler", "Sampler")
+            self.home()
+            self.open(self.ui.screen().home_play_label() or "Perform", "Sampler")
         return st, self.ui.screen()
 
     def kit(self) -> None:
